@@ -387,7 +387,7 @@ static const uint16_t switch_ids[][2] = {
     { 0x057E, 0x2017 },     /* SNES Online */
     { 0x057E, 0x2019 },     /* N64 Online */
     { 0x057E, 0x201A },     /* Mega Drive Online */
-    { 0x057E, 0x201E },     
+    { 0x057E, 0x201E },
 };
 
 typedef struct {
@@ -672,8 +672,8 @@ static int joycon_init(void *ctx, int step, const pad_output *o, uint8_t *b, int
 }
 
 
+static const uint16_t wii_remote_ids[][2] = { { 0x057E, 0x0306 } };
 static const uint16_t wii_ids[][2] = {
-    { 0x057E, 0x0306 },     /* Wii Remote */
     { 0x057E, 0x0330 },     /* Wii U Pro Controller (and Wii Remote Plus) */
 };
 
@@ -835,10 +835,18 @@ static int wii_init(void *ctx, int step, const pad_output *o, uint8_t *b, int ma
 
 /* Rumble and player LEDs (report 0x11: bit 0 rumble, bits 4-7 the LEDs), or
  * the report mode again when a status report took it away. */
+static int wii_led_report(const pad_output *o, uint8_t *b, int max)
+{
+    const int player = o->player >= 1 && o->player <= 4 ? o->player : 1;
+    if (max < 2) return 0;
+    b[0] = 0x11;
+    b[1] = (uint8_t)(((o->strong || o->weak) ? 0x01 : 0x00) | (0x10 << (player - 1)));
+    return 2;
+}
+
 static int wii_output(void *ctx, const pad_output *o, uint8_t *b, int max)
 {
     wii_ctx *c = ctx;
-    const int player = o->player >= 1 && o->player <= 4 ? o->player : 1;
 
     if (c->mode_lost) {
         if (max < 3) return 0;
@@ -849,10 +857,153 @@ static int wii_output(void *ctx, const pad_output *o, uint8_t *b, int max)
         b[2] = 0x34;
         return 3;
     }
-    if (max < 2) return 0;
-    b[0] = 0x11;
-    b[1] = (uint8_t)(((o->strong || o->weak) ? 0x01 : 0x00) | (0x10 << (player - 1)));
-    return 2;
+    return wii_led_report(o, b, max);
+}
+
+/* The original Wii Remote can use a short report for its own buttons.
+ * Accessory bytes are read as Nunchuk input only after identifying it. */
+enum wii_remote_stage {
+    WII_REMOTE_LED, WII_REMOTE_STATUS, WII_REMOTE_WRITE_F0, WII_REMOTE_WRITE_FB,
+    WII_REMOTE_READ_ID, WII_REMOTE_MODE, WII_REMOTE_IDLE
+};
+
+typedef struct {
+    enum wii_remote_stage stage;
+    int attempts, status_known, extension, nunchuk;
+    long due;
+} wii_remote_ctx;
+
+static const bit_button wii_nunchuk_core_bits[] = {
+    { 0, 0x08, PAD_UP }, { 0, 0x04, PAD_DOWN },
+    { 0, 0x01, PAD_LEFT }, { 0, 0x02, PAD_RIGHT },
+    { 0, 0x10, PAD_OPTIONS }, { 1, 0x10, PAD_CREATE },
+    { 1, 0x08, PAD_CROSS }, { 1, 0x04, PAD_CIRCLE },
+    { 1, 0x02, PAD_SQUARE }, { 1, 0x01, PAD_TRIANGLE },
+    { 1, 0x80, PAD_PS },
+};
+
+static void wii_remote_set_stage(wii_remote_ctx *remote, enum wii_remote_stage stage)
+{
+    remote->stage = stage;
+    remote->attempts = 0;
+    remote->due = 0;
+}
+
+static uint8_t nunchuk_axis(int delta)
+{
+    const int distance = delta < 0 ? -delta : delta;
+    if (distance <= 8) return 128;
+    if (distance >= 96) return delta < 0 ? 0 : 255;
+    return (uint8_t)(128 + (delta < 0 ? -128 : 127) * (distance - 8) / 88);
+}
+
+static int wii_remote_parse(void *ctx, const uint8_t *r, int n, pad_state *st)
+{
+    wii_remote_ctx *remote = ctx;
+    if (n < 1) return PARSE_NONE;
+    int extension_report = (r[0] == 0x32 && n >= 11) || (r[0] == 0x34 && n >= 22);
+    if (r[0] == 0x20 && n >= 7) {
+        int present = !!(r[3] & 0x02);
+        if (!remote->status_known || present != remote->extension) {
+            remote->status_known = 1;
+            remote->extension = present;
+            remote->nunchuk = 0;
+            wii_remote_set_stage(remote, present ? WII_REMOTE_WRITE_F0 : WII_REMOTE_MODE);
+            /* Publish core input and release accessory buttons on removal. */
+        } else {
+            if (remote->stage == WII_REMOTE_IDLE) wii_remote_set_stage(remote, WII_REMOTE_MODE);
+            return PARSE_NONE;
+        }
+    } else if (r[0] == 0x22 && n >= 5 && r[3] == 0x16 && remote->attempts &&
+               (remote->stage == WII_REMOTE_WRITE_F0 || remote->stage == WII_REMOTE_WRITE_FB)) {
+        enum wii_remote_stage next = remote->stage == WII_REMOTE_WRITE_F0 ?
+                                     WII_REMOTE_WRITE_FB : WII_REMOTE_READ_ID;
+        wii_remote_set_stage(remote, r[4] == 0 ? next : WII_REMOTE_MODE);
+        return PARSE_NONE;
+    } else if (r[0] == 0x21 && n >= 6 && remote->stage == WII_REMOTE_READ_ID &&
+               remote->attempts && r[4] == 0 && r[5] == 0xfa) {
+        remote->nunchuk = n >= 12 && r[3] == 0x50 &&
+                          r[8] == 0xa4 && r[9] == 0x20 && r[10] == 0 && r[11] == 0;
+        wii_remote_set_stage(remote, WII_REMOTE_MODE);
+        return PARSE_NONE;
+    } else if (!(r[0] == 0x30 && n >= 3) && !extension_report) {
+        return PARSE_NONE;
+    }
+
+    if (remote->stage == WII_REMOTE_MODE && remote->attempts &&
+        (remote->nunchuk ? extension_report : r[0] == 0x30))
+        wii_remote_set_stage(remote, WII_REMOTE_IDLE);
+
+    wii_core_sideways(r + 1, st);
+    if (!remote->nunchuk) {
+        if (st->buttons & PAD_R1) st->buttons = (st->buttons & ~(uint32_t)PAD_R1) | PAD_TRIANGLE;
+        return PARSE_OK;
+    }
+    st->buttons = bits_set(r + 1, wii_nunchuk_core_bits, BITS(wii_nunchuk_core_bits));
+    if (extension_report) {
+        const uint8_t *e = r + 3;
+        /* Some remotes send all ones when the accessory becomes unavailable. */
+        static const uint8_t absent[6] = {255, 255, 255, 255, 255, 255};
+        if (memcmp(e, absent, sizeof absent) != 0) {
+            st->lx = nunchuk_axis((int)e[0] - 128);
+            st->ly = nunchuk_axis(128 - (int)e[1]);
+            if (!(e[5] & 0x02)) st->buttons |= PAD_L1;
+            if (!(e[5] & 0x01)) { st->buttons |= PAD_L2; st->l2 = 255; }
+        }
+    }
+    return PARSE_OK;
+}
+
+static int wii_remote_poll_report(void *ctx, const pad_output *o, uint8_t *b, int max, long now)
+{
+    wii_remote_ctx *remote = ctx;
+    if (remote->stage == WII_REMOTE_IDLE || now < remote->due || max < 22) return 0;
+    if (remote->attempts == 2) {
+        if (remote->stage == WII_REMOTE_MODE && !remote->nunchuk) {
+            wii_remote_set_stage(remote, WII_REMOTE_IDLE);
+            return 0;
+        }
+        remote->nunchuk = 0;
+        wii_remote_set_stage(remote, WII_REMOTE_MODE);
+    }
+    uint8_t rumble = (uint8_t)(o->strong || o->weak);
+    int n;
+    switch (remote->stage) {
+    case WII_REMOTE_LED:
+        wii_remote_set_stage(remote, WII_REMOTE_STATUS);
+        remote->due = now + 60;
+        return wii_led_report(o, b, max);
+    case WII_REMOTE_STATUS:
+        b[0] = 0x15; b[1] = rumble; n = 2;
+        break;
+    case WII_REMOTE_WRITE_F0:
+        n = wii_write(b, max, 0xa400f0, 0x55); b[1] |= rumble;
+        break;
+    case WII_REMOTE_WRITE_FB:
+        n = wii_write(b, max, 0xa400fb, 0x00); b[1] |= rumble;
+        break;
+    case WII_REMOTE_READ_ID:
+        b[0] = 0x17; b[1] = 0x04 | rumble;
+        b[2] = 0xa4; b[3] = 0; b[4] = 0xfa; b[5] = 0; b[6] = 6;
+        n = 7;
+        break;
+    case WII_REMOTE_MODE:
+        b[0] = 0x12; b[1] = 0x04 | rumble;
+        b[2] = remote->nunchuk ? 0x34 : 0x30;
+        n = 3;
+        break;
+    default:
+        return 0;
+    }
+    ++remote->attempts;
+    remote->due = now + 750;
+    return n;
+}
+
+static int wii_remote_output(void *ctx, const pad_output *o, uint8_t *b, int max)
+{
+    (void)ctx;
+    return wii_led_report(o, b, max);
 }
 
 /* ---- the table ---------------------------------------------------------
@@ -880,6 +1031,10 @@ static const pad_profile k_profiles[] = {
     { .name = "Joy-Con", .ids = joycon_ids, .nids = NIDS(joycon_ids),
       .parse = joycon_parse, .init_report = joycon_init, .needs_full = 1,
       .setup = joycon_setup },
+
+    { .name = "Wii Remote", .ids = wii_remote_ids, .nids = NIDS(wii_remote_ids),
+      .parse = wii_remote_parse, .build_output = wii_remote_output,
+      .poll_report = wii_remote_poll_report },
 
     { .name = "Wii", .ids = wii_ids, .nids = NIDS(wii_ids),
       .parse = wii_parse, .build_output = wii_output, .init_report = wii_init,

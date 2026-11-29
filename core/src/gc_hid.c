@@ -10,6 +10,108 @@ static const GcButton hid_buttons[] = {GC_BUTTON_CROSS, GC_BUTTON_CIRCLE, GC_BUT
 
 #define HID_CANONICAL_BUTTONS (sizeof(hid_buttons) / sizeof(hid_buttons[0]))
 
+static int hid_has_dualshock3_layout(const GcHidLayout *layout)
+{
+    /* Report 1 has a reserved byte, 17 to 19 button bits, then stick axes
+     * at byte 6 on the wire. These field offsets exclude the report ID. */
+    if (!layout->numbered || layout->count < 21 || layout->count > 23) return 0;
+    const size_t button_count = layout->count - 4;
+    for (size_t i = 0; i < button_count; ++i) {
+        const GcHidField *f = &layout->fields[i];
+        if (f->report != 1 || f->page != 9 || f->usage != i + 1 ||
+            f->is_array || f->offset != 8 + i || f->bits != 1 ||
+            f->minimum != 0 || f->maximum != 1)
+            return 0;
+    }
+    static const uint16_t stick_usages[] = {0x30, 0x31, 0x32, 0x35};
+    for (size_t i = 0; i < 4; ++i) {
+        const GcHidField *f = &layout->fields[button_count + i];
+        if (f->report != 1 || f->page != 1 || f->usage != stick_usages[i] ||
+            f->offset != 40 + i * 8 || f->bits != 8 ||
+            f->minimum != 0 || f->maximum != 255)
+            return 0;
+    }
+    return 1;
+}
+
+/* The adapter presents two complete pads on one interface. Each report
+ * has four byte-sized axes, a hat and twelve digital buttons. */
+static int hid_has_ps2_twin_usb_layout(const GcHidLayout *layout)
+{
+    if (!layout->numbered || layout->count != 34) return 0;
+    unsigned offsets[2] = {0, 0};
+    for (size_t i = 0; i < layout->count; ++i) {
+        const GcHidField *field = &layout->fields[i];
+        unsigned control;
+        if (field->is_array || field->report < 1 || field->report > 2)
+            return 0;
+        if (field->page == 1 && field->bits == 8 && field->offset <= 24 &&
+            field->offset % 8 == 0 && field->minimum == 0 && field->maximum == 255) {
+            switch (field->usage) {
+            case 0x30: control = 0; break;
+            case 0x31: control = 1; break;
+            case 0x32: control = 2; break;
+            case 0x35: control = 3; break;
+            default: return 0;
+            }
+        } else if (field->page == 1 && field->usage == 0x39 && field->bits == 4 &&
+                   field->offset == 32 && (int64_t)field->maximum - field->minimum == 7) {
+            control = 4;
+        } else if (field->page == 9 && field->usage >= 1 && field->usage <= 12 &&
+                   field->bits == 1 && field->offset == 35 + field->usage &&
+                   field->minimum == 0 && field->maximum == 1) {
+            control = 4u + field->usage;
+        } else {
+            return 0;
+        }
+        offsets[field->report - 1] |= 1u << control;
+    }
+    return offsets[0] == 0x1ffffu && offsets[1] == 0x1ffffu;
+}
+
+/* Upstream PR #29 3f2917d: only 12BA:0100 remaps Button1/2/3. */
+void gc_hid_set_device(GcHidLayout *layout, uint16_t vid, uint16_t pid)
+{
+    if (!layout) return;
+    layout->ps3_gh_guitar = vid == 0x12ba && pid == 0x0100;
+    layout->dualshock3_layout = vid == 0x054c && pid == 0x0268 &&
+                                hid_has_dualshock3_layout(layout);
+    layout->ps2_twin_usb = vid == 0x0810 && pid == 0x0001 &&
+                          hid_has_ps2_twin_usb_layout(layout);
+}
+
+int gc_hid_accepts_report(const GcHidLayout *layout, const uint8_t *data, size_t size)
+{
+    return !layout->ps2_twin_usb || (size == 8 && data[0] == 1);
+}
+
+static uint32_t hid_button_mask(const GcHidLayout *layout, unsigned usage)
+{
+    static const GcButton guitar[] = {GC_BUTTON_SQUARE, GC_BUTTON_CROSS, GC_BUTTON_CIRCLE};
+    static const GcButton ds3[] = {
+        GC_BUTTON_SHARE, GC_BUTTON_L3, GC_BUTTON_R3, GC_BUTTON_OPTIONS,
+        GC_BUTTON_UP, GC_BUTTON_RIGHT, GC_BUTTON_DOWN, GC_BUTTON_LEFT,
+        GC_BUTTON_L2, GC_BUTTON_R2, GC_BUTTON_L1, GC_BUTTON_R1,
+        GC_BUTTON_TRIANGLE, GC_BUTTON_CIRCLE, GC_BUTTON_CROSS, GC_BUTTON_SQUARE,
+        GC_BUTTON_PS,
+    };
+    /* Physical button order for the Twin USB collection, as recorded in
+     * SDL_GameControllerDB for 0810:0001. */
+    static const GcButton ps2[] = {
+        GC_BUTTON_TRIANGLE, GC_BUTTON_CIRCLE, GC_BUTTON_CROSS, GC_BUTTON_SQUARE,
+        GC_BUTTON_L2, GC_BUTTON_R2, GC_BUTTON_L1, GC_BUTTON_R1,
+        GC_BUTTON_SHARE, GC_BUTTON_OPTIONS, GC_BUTTON_L3, GC_BUTTON_R3,
+    };
+    if (!usage || usage > HID_CANONICAL_BUTTONS) return 0;
+    if (layout && layout->ps2_twin_usb)
+        return usage <= sizeof(ps2) / sizeof(ps2[0]) ? gc_button_mask(ps2[usage - 1]) : 0;
+    if (layout && layout->dualshock3_layout)
+        return usage <= sizeof(ds3) / sizeof(ds3[0]) ? gc_button_mask(ds3[usage - 1]) : 0;
+    return gc_button_mask(layout && layout->ps3_gh_guitar && usage <= 3
+        ? guitar[usage - 1] : hid_buttons[usage - 1]);
+}
+
+
 static uint32_t hid_hat_mask(int32_t minimum, int32_t maximum, int32_t value)
 {
     static const uint32_t hats8[] = {
@@ -214,24 +316,26 @@ int gc_hid_parse_descriptor(const uint8_t *data, size_t size, GcHidLayout *layou
     return depth || stack_size || (!layout->count && !layout->raw_count) ? -1 : 0;
 }
 
-/* Positional mapping for a report that declared no standard usages.
- *
- * Order decides, which is the only information such a descriptor gives: single
- * bit fields are buttons in canonical order, a small 2-4 bit range is a hat, and
- * wide fields are the left stick, right stick, then the triggers. Everything is
- * scaled through the field's declared range. This is deliberately a starting
- * point rather than a guess at the truth: it makes an unmapped pad produce input
- * that the setup wizard can remap into a custom profile, instead of the device
- * reporting no input at all and looking broken. */
+/* Positional HID fallback for descriptors without standard control usages.
+ * Values are scaled using each field's declared range. */
 static int gcid_generic_input(const GcHidLayout *layout, unsigned report,
                               const uint8_t *data, size_t size, ScePadData *pad)
 {
+    if (layout->raw_count > GC_HID_MAX_FIELDS) return 0;
+    /* Validate the complete report before changing the pad state. */
+    for (size_t i = 0; i < layout->raw_count; ++i) {
+        const GcHidField *f = &layout->raw_fields[i];
+        if (f->report == report && (!f->bits || f->bits > 32 ||
+            ((size_t)f->offset + f->bits - 1) / 8 >= size))
+            return 0;
+    }
     int found = 0;
     unsigned wide = 0, buttons = 0;
+    int has_hat = 0;
+    uint32_t directions = 0;
     for (size_t i = 0; i < layout->raw_count; ++i) {
         const GcHidField *f = &layout->raw_fields[i];
         if (f->report != report) continue;
-        if ((size_t)f->offset + f->bits > size * 8) return 0;
         uint32_t raw = 0;
         for (unsigned bit = 0; bit < f->bits; ++bit)
             raw |= (uint32_t)((data[(f->offset + bit) / 8] >>
@@ -243,15 +347,16 @@ static int gcid_generic_input(const GcHidLayout *layout, unsigned report,
         found = 1;
         if (f->bits == 1) {
             if (buttons < HID_CANONICAL_BUTTONS) {
-                const uint32_t mask = gc_button_mask(hid_buttons[buttons]);
+                const uint32_t mask = hid_button_mask(layout, buttons + 1);
                 pad->buttons = (pad->buttons & ~mask) |
                                (value && !(f->null_state && value < f->minimum) ? mask : 0);
             }
             ++buttons;
             continue;
         }
-        if (f->bits <= 4 && span >= 1 && span <= 15) {
-            pad->buttons |= hid_hat_mask(f->minimum, f->maximum, (int32_t)value);
+        if (f->bits <= 4 && (span == 3 || span == 7)) {
+            has_hat = 1;
+            directions |= hid_hat_mask(f->minimum, f->maximum, (int32_t)value);
             continue;
         }
         if (f->bits < 8 || span <= 0) continue;
@@ -270,13 +375,18 @@ static int gcid_generic_input(const GcHidLayout *layout, unsigned report,
         }
         ++wide;
     }
+    if (has_hat) {
+        const uint32_t dpad_mask = SCE_PAD_BUTTON_UP | SCE_PAD_BUTTON_DOWN |
+                                   SCE_PAD_BUTTON_LEFT | SCE_PAD_BUTTON_RIGHT;
+        pad->buttons = (pad->buttons & ~dpad_mask) | directions;
+    }
     return found;
 }
 
 int gc_hid_input(const GcHidLayout *layout, const uint8_t *data, size_t size, ScePadData *pad)
 {
     if (!layout || !data || !pad || !size ||
-        layout->count > GC_HID_MAX_FIELDS)
+        layout->count > GC_HID_MAX_FIELDS || !gc_hid_accepts_report(layout, data, size))
         return 0;
     unsigned report = layout->numbered ? *data++ : 0;
     if (layout->numbered) --size;
@@ -305,7 +415,7 @@ int gc_hid_input(const GcHidLayout *layout, const uint8_t *data, size_t size, Sc
                 ? f->array_usage_max : (uint16_t)HID_CANONICAL_BUTTONS;
             for (uint16_t usage = f->array_usage_min;
                  usage <= last; ++usage)
-                array_mask |= gc_button_mask(hid_buttons[usage - 1]);
+                array_mask |= hid_button_mask(layout, usage);
         } else if (f->page == 1 && f->usage == 0x39) {
             has_hat = 1;
         } else if (f->page == 1 && f->usage >= 0x90 &&
@@ -336,10 +446,10 @@ int gc_hid_input(const GcHidLayout *layout, const uint8_t *data, size_t size, Sc
             uint16_t usage = 0;
             if (hid_array_usage(f, (int32_t)value, is_null, &usage) &&
                 usage <= HID_CANONICAL_BUTTONS)
-                pad->buttons |= gc_button_mask(hid_buttons[usage - 1]);
+                pad->buttons |= hid_button_mask(layout, usage);
         } else if (f->page == 9) {
             if (f->usage <= HID_CANONICAL_BUTTONS) {
-                const uint32_t mask = gc_button_mask(hid_buttons[f->usage - 1]);
+                const uint32_t mask = hid_button_mask(layout, f->usage);
                 pad->buttons = (pad->buttons & ~mask) |
                                (!is_null && value ? mask : 0);
             }
@@ -377,6 +487,9 @@ int gc_hid_input(const GcHidLayout *layout, const uint8_t *data, size_t size, Sc
                         break;
                     default: break;
                     }
+                } else if (layout->ps2_twin_usb && (f->usage == 0x32 || f->usage == 0x35)) {
+                    if (f->usage == 0x32) pad->rightStick.y = 128;
+                    else pad->rightStick.x = 128;
                 } else {
                     switch (f->usage) {
                     case 0x30: pad->leftStick.x = 128; break;
@@ -434,7 +547,8 @@ int gc_hid_input(const GcHidLayout *layout, const uint8_t *data, size_t size, Sc
             case 0x33: pad->rightStick.x = axis; break;
             case 0x34: pad->rightStick.y = axis; break;
             case 0x32:
-                if (combined_trigger) {
+                if (layout->ps2_twin_usb) pad->rightStick.y = axis;
+                else if (combined_trigger) {
                     /* Legacy DirectInput commonly folds both triggers onto a
                      * centered Z axis.  A small midpoint deadband prevents a
                      * neutral 127/128 report from looking permanently held. */
@@ -446,7 +560,8 @@ int gc_hid_input(const GcHidLayout *layout, const uint8_t *data, size_t size, Sc
                 else pad->rightStick.x = axis;
                 break;
             case 0x35:
-                if (four_stick_axes) pad->analogButtons.r2 = axis;
+                if (layout->ps2_twin_usb) pad->rightStick.x = axis;
+                else if (four_stick_axes) pad->analogButtons.r2 = axis;
                 else pad->rightStick.y = axis;
                 break;
             default: break;
@@ -500,7 +615,7 @@ int gc_hid_values(const GcHidLayout *layout, const uint8_t *data, size_t size,
                   GcHidValue *values, size_t capacity, size_t *count)
 {
     if (!layout || !data || !values || !count || !size ||
-        layout->count > GC_HID_MAX_FIELDS)
+        layout->count > GC_HID_MAX_FIELDS || !gc_hid_accepts_report(layout, data, size))
         return 0;
     unsigned report = layout->numbered ? *data++ : 0;
     if (layout->numbered)
@@ -723,7 +838,7 @@ void gc_hid_apply_profile_values(const GcHidLayout *layout,
         replaced |= gc_button_mask((GcButton)target);
         if (binding->source.page == 9 && binding->source.usage >= 1 &&
             binding->source.usage <= HID_CANONICAL_BUTTONS) {
-            replaced |= gc_button_mask(hid_buttons[binding->source.usage - 1]);
+            replaced |= hid_button_mask(layout, binding->source.usage);
         } else if (binding->source.page == 1 &&
                    binding->source.usage == 0x39) {
             replaced |= hid_hat_mask(binding->source.minimum,

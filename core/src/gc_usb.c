@@ -1,16 +1,53 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "gc_usb.h"
+#ifndef GC_GH5_USB_DIAGNOSTIC
+#define GC_GH5_USB_DIAGNOSTIC 0
+#endif
 #include "log.h"
 #include <stdio.h>
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <pthread.h>
 #include <sys/ioctl.h>
 #include <dev/usb/usb.h>
 #include <dev/usb/usb_ioctl.h>
 #include <dev/usb/usbdi.h>
 #include <dev/usb/usb_endian.h>
+
+#if GC_GH5_USB_DIAGNOSTIC
+typedef struct {
+    int used;
+    char path[32];
+    uint16_t vid, pid;
+    int interface_index;
+} Gh5TraceKey;
+static Gh5TraceKey gh5_trace_keys[16];
+static unsigned gh5_trace_next;
+
+/* gc_usb_devices() runs every service pass (8 ms). Keep inventory diagnostics
+ * once per device/interface so the log remains useful instead of rotating. */
+static int gh5_trace_key_once(const char *path, uint16_t vid, uint16_t pid,
+                              int interface_index)
+{
+    for (unsigned i = 0; i < sizeof gh5_trace_keys / sizeof gh5_trace_keys[0]; ++i) {
+        Gh5TraceKey *key = &gh5_trace_keys[i];
+        if (key->used && key->vid == vid && key->pid == pid &&
+            key->interface_index == interface_index && !strcmp(key->path, path))
+            return 0;
+    }
+    Gh5TraceKey *key = &gh5_trace_keys[gh5_trace_next++ %
+        (sizeof gh5_trace_keys / sizeof gh5_trace_keys[0])];
+    memset(key, 0, sizeof *key);
+    key->used = 1;
+    snprintf(key->path, sizeof key->path, "%s", path);
+    key->vid = vid;
+    key->pid = pid;
+    key->interface_index = interface_index;
+    return 1;
+}
+#endif
 
 typedef struct {
     int interface_index, interface_number, alternate_setting;
@@ -32,7 +69,8 @@ static int endpoint_add(GcUsbCandidate *candidate, uint8_t endpoint)
     return 0;
 }
 
-static int read_hid_layout(int fd, int interface_index, uint8_t interface_number,
+static int read_hid_layout(int fd, const char *path, uint16_t vid, uint16_t pid,
+                           int interface_index, uint8_t interface_number,
                            uint16_t report_length, GcHidLayout *layout)
 {
     if (interface_index < 0 || interface_index > 255) return -1;
@@ -73,6 +111,34 @@ static int read_hid_layout(int fd, int interface_index, uint8_t interface_number
         return -1;
     }
     const int parsed = gc_hid_parse_descriptor(report, (size_t)actlen, layout);
+    if (parsed == 0) gc_hid_set_device(layout, vid, pid);
+#if GC_GH5_USB_DIAGNOSTIC
+    if (vid == 0x12ba && pid == 0x0100) {
+        static int gh5_descriptor_dumped;
+        if (!gh5_descriptor_dumped) {
+            gh5_descriptor_dumped = 1;
+            log_line("gh5: HID descriptor path=%s vid=%04x pid=%04x iface_index=%d iface=%u report_len=%d read_ok=%d parse=%d fields=%u raw=%u numbered=%d",
+                     path, vid, pid, interface_index, (unsigned)interface_number,
+                     actlen, read_ok, parsed, (unsigned)layout->count,
+                     (unsigned)layout->raw_count, layout->numbered);
+            for (int off = 0; off < actlen; off += 16) {
+                char line[16 * 3 + 1];
+                size_t used = 0;
+                for (int j = off; j < actlen && j < off + 16; ++j) {
+                    int n = snprintf(line + used, sizeof line - used,
+                                     "%s%02x", j == off ? "" : " ", report[j]);
+                    if (n < 0 || (size_t)n >= sizeof line - used) break;
+                    used += (size_t)n;
+                }
+                line[used] = '\0';
+                log_line("gh5: HID_DESC[%03d..%03d] %s", off,
+                         (off + 15 < actlen) ? off + 15 : actlen - 1, line);
+            }
+        }
+    }
+#else
+    (void)path; (void)vid; (void)pid;
+#endif
     /* This path runs on every scan, so say it a few times and not a few
      * hundred: at full rate it rotates vpad.log away within seconds. */
     static int noted_parsed;
@@ -81,6 +147,103 @@ static int read_hid_layout(int fd, int interface_index, uint8_t interface_number
                  (unsigned)interface_number, actlen, parsed,
                  (unsigned)layout->count, (unsigned)layout->raw_count, layout->numbered);
     return parsed == 0 ? 0 : -1;
+}
+
+/* PR #32: cache parsed HID layouts so frequent USB scans do not repeatedly
+ * fetch a device's report descriptor and restart device-side setup state. */
+#define HID_LAYOUT_CACHE 8
+static struct {
+    int used;
+    char path[32];
+    uint16_t vid, pid, bcd_device, report_length;
+    int interface_index;
+    GcHidLayout layout;
+} hid_layout_cache[HID_LAYOUT_CACHE];
+static unsigned hid_layout_cache_next;
+/* PR32 beb1d93: table synchronization. Device I/O is not performed with this mutex held. */
+static pthread_mutex_t hid_layout_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Prevent two concurrent full scans from invalidating each other's seen mask. */
+static pthread_mutex_t hid_layout_scan_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* A node can be recycled with identical VID/PID/interface/report length.
+ * Forget its descriptor at feed retirement, or after a completed scan finds
+ * its path missing. Retain gc_usb_forget_path as a compatibility alias for
+ * previously integrated GH5 diagnostics/tests. */
+void gc_usb_hid_layout_forget(const char *path)
+{
+    if (!path || !*path) return;
+    pthread_mutex_lock(&hid_layout_cache_lock);
+    for (unsigned i = 0; i < HID_LAYOUT_CACHE; ++i)
+        if (hid_layout_cache[i].used && !strcmp(hid_layout_cache[i].path, path))
+            memset(&hid_layout_cache[i], 0, sizeof hid_layout_cache[i]);
+    pthread_mutex_unlock(&hid_layout_cache_lock);
+}
+
+void gc_usb_forget_path(const char *path)
+{
+    gc_usb_hid_layout_forget(path);
+}
+
+/* The bitmask marks cache positions still backed by a node in this scan.
+ * All nodes are considered, even when the returned device array is full. */
+static unsigned hid_layout_cache_mark_seen(const char *path, unsigned seen)
+{
+    pthread_mutex_lock(&hid_layout_cache_lock);
+    for (unsigned i = 0; i < HID_LAYOUT_CACHE; ++i)
+        if (hid_layout_cache[i].used && !strcmp(hid_layout_cache[i].path, path))
+            seen |= 1u << i;
+    pthread_mutex_unlock(&hid_layout_cache_lock);
+    return seen;
+}
+
+static void hid_layout_cache_drop_unseen(unsigned seen)
+{
+    pthread_mutex_lock(&hid_layout_cache_lock);
+    for (unsigned i = 0; i < HID_LAYOUT_CACHE; ++i)
+        if (hid_layout_cache[i].used && !(seen & (1u << i)))
+            memset(&hid_layout_cache[i], 0, sizeof hid_layout_cache[i]);
+    pthread_mutex_unlock(&hid_layout_cache_lock);
+}
+
+static int read_hid_layout_cached(int fd, const char *path, uint16_t vid, uint16_t pid,
+                                  uint16_t bcd_device, int interface_index, uint8_t interface_number,
+                                  uint16_t report_length, GcHidLayout *layout)
+{
+    pthread_mutex_lock(&hid_layout_cache_lock);
+    for (unsigned i = 0; i < HID_LAYOUT_CACHE; ++i) {
+        if (hid_layout_cache[i].used && hid_layout_cache[i].vid == vid &&
+            hid_layout_cache[i].pid == pid &&
+            hid_layout_cache[i].bcd_device == bcd_device &&
+            hid_layout_cache[i].interface_index == interface_index &&
+            hid_layout_cache[i].report_length == report_length &&
+            !strcmp(hid_layout_cache[i].path, path)) {
+            *layout = hid_layout_cache[i].layout;
+            pthread_mutex_unlock(&hid_layout_cache_lock);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&hid_layout_cache_lock);
+    if (read_hid_layout(fd, path, vid, pid, interface_index, interface_number,
+                        report_length, layout) != 0)
+        return -1;
+    pthread_mutex_lock(&hid_layout_cache_lock);
+    unsigned slot = HID_LAYOUT_CACHE;
+    for (unsigned i = 0; i < HID_LAYOUT_CACHE && slot == HID_LAYOUT_CACHE; ++i) {
+        if (hid_layout_cache[i].used && !strcmp(hid_layout_cache[i].path, path) &&
+            hid_layout_cache[i].interface_index == interface_index)
+            slot = i;
+    }
+    if (slot == HID_LAYOUT_CACHE) slot = hid_layout_cache_next++ % HID_LAYOUT_CACHE;
+    hid_layout_cache[slot].used = 1;
+    snprintf(hid_layout_cache[slot].path, sizeof hid_layout_cache[slot].path, "%s", path);
+    hid_layout_cache[slot].vid = vid;
+    hid_layout_cache[slot].pid = pid;
+    hid_layout_cache[slot].bcd_device = bcd_device;
+    hid_layout_cache[slot].report_length = report_length;
+    hid_layout_cache[slot].interface_index = interface_index;
+    hid_layout_cache[slot].layout = *layout;
+    pthread_mutex_unlock(&hid_layout_cache_lock);
+    return 0;
 }
 
 static void select_candidate(GcUsbDevice *device, const GcUsbCandidate *candidate)
@@ -135,7 +298,13 @@ int gc_usb_inspect_matching(const char *path, GcUsbInterfaceKind required_kind,
     if (ioctl(fd, USB_GET_DEVICE_DESC, &desc) != 0) { close(fd); return -1; }
     device->vid = UGETW(desc.idVendor);
     device->pid = UGETW(desc.idProduct);
+    const uint16_t bcd_device = UGETW(desc.bcdDevice);
     snprintf(device->path, sizeof(device->path), "%s", path);
+#if GC_GH5_USB_DIAGNOSTIC
+    if (device->vid == 0x12ba && device->pid == 0x0100 &&
+        gh5_trace_key_once(path, device->vid, device->pid, -1))
+        log_line("gh5: USB device path=%s VID=%04x PID=%04x", path, device->vid, device->pid);
+#endif
     int config = 0;
     if (ioctl(fd, USB_GET_CONFIG, &config) != 0 || config < 0 || config > 255) {
         close(fd); return -1;
@@ -161,6 +330,10 @@ int gc_usb_inspect_matching(const char *path, GcUsbInterfaceKind required_kind,
             candidate.interface_index = index;
             candidate.interface_number = d[2];
             candidate.alternate_setting = d[3];
+#if GC_GH5_USB_DIAGNOSTIC
+            const int gh5_trace_iface = device->vid == 0x12ba && device->pid == 0x0100 &&
+                gh5_trace_key_once(path, device->vid, device->pid, index);
+#endif
             candidate.subclass = d[6];
             candidate.protocol = d[7];
 
@@ -183,17 +356,34 @@ int gc_usb_inspect_matching(const char *path, GcUsbInterfaceKind required_kind,
                                 ((uint16_t)child[offset + 2] << 8);
                     }
                 }
-                if (child[1] == 5 && child[0] >= 7 && (child[3] & 3u) == 3 &&
-                    endpoint_add(&candidate, child[2]) != 0)
-                    endpoints_valid = 0;
+                if (child[1] == 5 && child[0] >= 7 && (child[3] & 3u) == 3) {
+#if GC_GH5_USB_DIAGNOSTIC
+                    if (gh5_trace_iface) {
+                        const unsigned mps = ((unsigned)child[4] | ((unsigned)child[5] << 8)) & 0x07ffu;
+                        log_line("gh5: endpoint iface=%u addr=%02x attr=%02x max_packet=%u interval=%u",
+                                 (unsigned)candidate.interface_number, child[2], child[3], mps, child[6]);
+                    }
+#endif
+                    if (endpoint_add(&candidate, child[2]) != 0) endpoints_valid = 0;
+                }
                 next += child[0];
             }
             int hid_valid = 0;
             if (d[5] == 3 && d[6] != 1 && d[3] == 0)
-                hid_valid = read_hid_layout(fd, index, d[2],
-                    hid_report_length, &candidate.layout) == 0;
+                hid_valid = read_hid_layout_cached(fd, path, device->vid, device->pid,
+                    bcd_device, index, d[2], hid_report_length, &candidate.layout) == 0;
             candidate.kind = gc_usb_classify_interface(
                 d[5], d[6], d[7], d[3], hid_valid);
+#if GC_GH5_USB_DIAGNOSTIC
+            if (gh5_trace_iface)
+                log_line("gh5: interface index=%d number=%u alt=%u class=%02x subclass=%02x protocol=%02x kind=%d hid_valid=%d IN=%u OUT=%u report_desc=%u fields=%u raw=%u numbered=%d",
+                         candidate.interface_index, (unsigned)candidate.interface_number,
+                         (unsigned)candidate.alternate_setting, d[5], d[6], d[7],
+                         (int)candidate.kind, hid_valid, candidate.in_count,
+                         candidate.out_count, hid_report_length,
+                         (unsigned)candidate.layout.count,
+                         (unsigned)candidate.layout.raw_count, candidate.layout.numbered);
+#endif
             int eligible = candidate.kind != GC_USB_INTERFACE_NONE &&
                 gc_usb_interface_matches(required_kind, candidate.kind) &&
                 (required_interface_number < 0 ||
@@ -225,13 +415,21 @@ int gc_usb_inspect(const char *path, GcUsbDevice *device)
     return gc_usb_inspect_matching(path, GC_USB_INTERFACE_NONE, -1, device);
 }
 
+/* PR32 beb1d93, adapted to the GH5 diagnostic reader. Walk the full
+ * /dev scan even when the caller's return array has no more capacity. */
 size_t gc_usb_devices(GcUsbDevice *devices, size_t capacity)
 {
+    if (!devices && capacity) return 0;
+    pthread_mutex_lock(&hid_layout_scan_lock);
     DIR *directory = opendir("/dev");
-    if (!directory) return 0;
+    if (!directory) {
+        pthread_mutex_unlock(&hid_layout_scan_lock);
+        return 0; /* Do not invalidate on a failed directory read. */
+    }
     size_t count = 0;
+    unsigned seen = 0;
     struct dirent *entry;
-    while (count < capacity && (entry = readdir(directory))) {
+    while ((entry = readdir(directory))) {
         unsigned bus, address;
         char extra;
         if (sscanf(entry->d_name, "ugen%u.%u%c", &bus, &address, &extra) != 2 || address <= 1)
@@ -239,8 +437,11 @@ size_t gc_usb_devices(GcUsbDevice *devices, size_t capacity)
         char path[32];
         int length = snprintf(path, sizeof(path), "/dev/ugen%u.%u", bus, address);
         if (length < 0 || (size_t)length >= sizeof(path)) continue;
-        if (gc_usb_inspect(path, &devices[count]) == 0) ++count;
+        if (count < capacity && gc_usb_inspect(path, &devices[count]) == 0) ++count;
+        seen = hid_layout_cache_mark_seen(path, seen);
     }
     closedir(directory);
+    hid_layout_cache_drop_unseen(seen);
+    pthread_mutex_unlock(&hid_layout_scan_lock);
     return count;
 }

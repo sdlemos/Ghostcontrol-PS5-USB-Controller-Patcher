@@ -48,6 +48,10 @@ typedef struct pad_profile {
     /* Prepares ctx for the exact model, when the profile covers several
      * that differ. NULL: nothing to prepare. */
     void (*setup)(void *ctx, uint16_t vid, uint16_t pid);
+
+    /* Optional report negotiation for devices that acknowledge commands or
+     * report accessory changes. Returns 0 until there is an output to send. */
+    int (*poll_report)(void *ctx, const pad_output *out, uint8_t *buf, int max, long now);
 } pad_profile;
 
 const pad_profile *profile_find(uint16_t vid, uint16_t pid);

@@ -242,6 +242,7 @@ static void note_failure(GcBt *bt, const char *what)
     snprintf(bt->last_failure, sizeof bt->last_failure, "%s", what);
     bt->last_failure_ms = now_ms();
     pthread_mutex_unlock(&bt->lock);
+    log_line("bluetooth: %s", what);
 }
 
 /* Engine thread: copies what the open host and its transport measured. */
@@ -300,9 +301,20 @@ static host_events bt_events(GcBt *bt)
     return ev;
 }
 
+static int close_hci_checked(const hci_t *hci)
+{
+    const hci_ops *ops = hci->ops;
+    if (!ops || !ops->close_checked ||
+        (ops->release_blocker && ops->release_blocker(hci->ctx)))
+        return -1;
+    return ops->close_checked(hci->ctx);
+}
+
 static void engine_try_open(GcBt *bt)
 {
     hci_t hci = {0};
+    const char *failure = "Bluetooth USB transport did not open.";
+    const char *cleanup_failure = NULL;
     int attempt = ++bt->attempt;
     pthread_mutex_lock(&bt->lock);
     bt->open_attempts++;
@@ -317,44 +329,30 @@ static void engine_try_open(GcBt *bt)
             set_state(bt, BT_READY, "");
             return;
         }
+        failure = "Bluetooth host setup did not complete.";
         if (bt->host) {
-            /* The transport opened but host setup failed, so this attempt did
-             * fail: count it, or the UI undercounts failed opens. */
-            pthread_mutex_lock(&bt->lock);
-            bt->open_failures++;
-            pthread_mutex_unlock(&bt->lock);
-            bt->release_error = "bt_host_setup_cleanup_pending";
-            set_state(bt, BT_FAILED, "Bluetooth setup cleanup pending");
-            return;
+            if (host_close_checked(bt->host) == 0)
+                bt->host = NULL;
+            else
+                cleanup_failure = "Bluetooth host setup failed and release is pending.";
+        } else if (hci.ops && close_hci_checked(&hci) != 0) {
+            bt->retained_hci = hci;
+            bt->retained_hci_owned = 1;
+            cleanup_failure = "Bluetooth transport release is pending after host setup failed.";
         }
-        if (hci.ops) {
-            if (!hci.ops->close_checked || hci.ops->close_checked(hci.ctx) != 0) {
-                bt->retained_hci = hci; bt->retained_hci_owned = 1;
-                pthread_mutex_lock(&bt->lock);
-                bt->open_failures++;
-                pthread_mutex_unlock(&bt->lock);
-                set_state(bt, BT_FAILED, "Bluetooth transport cleanup pending");
-                return;
-            }
-        }
-        pthread_mutex_lock(&bt->lock);
-        bt->open_failures++;
-        pthread_mutex_unlock(&bt->lock);
-        note_failure(bt, "controller did not answer the host setup");
-    } else {
-        if (hci.ops && (!hci.ops->close_checked || hci.ops->close_checked(hci.ctx) != 0)) {
-            bt->retained_hci = hci; bt->retained_hci_owned = 1;
-            set_state(bt, BT_FAILED, "Bluetooth partial-open cleanup pending");
-            return;
-        }
-        note_failure(bt, "Bluetooth USB transport did not open");
+    } else if (hci.ops && close_hci_checked(&hci) != 0) {
+        bt->retained_hci = hci;
+        bt->retained_hci_owned = 1;
+        cleanup_failure = "Bluetooth transport release is pending after USB open failed.";
     }
     pthread_mutex_lock(&bt->lock);
     bt->open_failures++;
     pthread_mutex_unlock(&bt->lock);
-    if (attempt >= BT_OPEN_TRIES)
-        set_state(bt, BT_FAILED,
-                  "The radio did not open. Another payload may already own it. Exit that payload, then Retry.");
+    note_failure(bt, cleanup_failure ? cleanup_failure : failure);
+    if (cleanup_failure)
+        bt->release_error = cleanup_failure;
+    if (cleanup_failure || attempt >= BT_OPEN_TRIES)
+        set_state(bt, BT_FAILED, cleanup_failure ? cleanup_failure : failure);
     else
         bt->next_try = now_ms() + BT_RETRY_MS;
 }
@@ -366,13 +364,13 @@ static void engine_lost(GcBt *bt)
     bt->transport_losses++;
     pthread_mutex_unlock(&bt->lock);
     note_failure(bt, "Bluetooth transport stopped responding");
-    /* A lost transport is released: the radio must not keep reporting itself
-     * open just because the host object survives its failed close. The radio
-     * session's counters are already captured above and the release error
-     * below keeps pairing/output fail-closed until an explicit Retry. */
     if (host_close_checked(bt->host) != 0) {
-        bt->release_error = "bt_host_release_failed";
-        host_abandon(bt->host); /* release failed: free it, stay fail-closed */
+        const char *blocker = host_release_blocker(bt->host);
+        if (blocker) log_line("bluetooth: host release blocked: %s", blocker);
+        bt->release_error = "Bluetooth transport stopped responding and release is pending.";
+        note_failure(bt, bt->release_error);
+        set_state(bt, BT_FAILED, bt->release_error);
+        return;
     }
     bt->host = NULL;
     set_state(bt, BT_FAILED,
@@ -383,16 +381,32 @@ static void engine_lost(GcBt *bt)
 
 static void engine_service_requests(GcBt *bt)
 {
-    int retry_pending = 0;
+    int retry;
     pthread_mutex_lock(&bt->lock);
-    retry_pending = bt->req_retry != 0;
+    retry = bt->req_retry;
+    bt->req_retry = 0;
     pthread_mutex_unlock(&bt->lock);
-    /* An explicit Retry is the user's remedy for a failed release: clear the
-     * fail-closed latch so the radio can be reopened. Ownership of an HCI still
-     * pending release keeps blocking until it is actually released. */
-    if (retry_pending && !bt->retained_hci_owned) bt->release_error = NULL;
-    if (bt->release_error || bt->retained_hci_owned) return;
-    int pair = 0, retry = 0, forget = 0, enabled;
+
+    /* Retry can only resume once the previous transport's release is checked. */
+    if (bt->release_error || bt->retained_hci_owned) {
+        if (!retry) return;
+        if (bt->host) {
+            if (host_close_checked(bt->host) != 0) {
+                note_failure(bt, "Bluetooth retry could not release the previous host.");
+                return;
+            }
+            bt->host = NULL;
+        }
+        if (bt->retained_hci_owned) {
+            if (close_hci_checked(&bt->retained_hci) != 0) {
+                note_failure(bt, "Bluetooth retry could not release the previous USB transport.");
+                return;
+            }
+            bt->retained_hci_owned = 0;
+        }
+        bt->release_error = NULL;
+    }
+    int pair = 0, forget = 0, enabled;
     unsigned char forget_addr[6];
     GcBtOutReq out_req[GC_BT_MAX_PADS];
 
@@ -405,7 +419,6 @@ static void engine_service_requests(GcBt *bt)
         pair = bt->req_pair_seconds;
         bt->req_pair_seconds = 0;
     }
-    if (bt->req_retry) { retry = 1; bt->req_retry = 0; }
     if (bt->host && bt->req_forget) {
         forget = 1;
         memcpy(forget_addr, bt->req_forget_addr, 6);
@@ -431,7 +444,12 @@ static void engine_service_requests(GcBt *bt)
         if (bt->host) {
             capture_radio(bt);
             if (host_close_checked(bt->host) == 0) bt->host = NULL;
-            else bt->release_error = "bt_host_release_failed";
+            else {
+                bt->release_error = "Bluetooth shutdown cleanup is pending.";
+                note_failure(bt, bt->release_error);
+                set_state(bt, BT_FAILED, bt->release_error);
+                return;
+            }
         }
         set_state(bt, BT_STOPPED, "Bluetooth is turned off.");
         return;
@@ -478,7 +496,8 @@ static void engine_refresh_snapshot(GcBt *bt)
     s.diag.at_last_failure_ms = bt->last_failure[0] ? bt->last_failure_ms : 0;
     pthread_mutex_unlock(&bt->lock);
 
-    if (bt->host) capture_radio(bt);
+    const int radio_open = bt->host && !bt->release_error;
+    if (radio_open) capture_radio(bt);
     {
         const GcBtDiag *r = &bt->radio_diag; /* engine-thread only */
         const uint32_t attempts = s.diag.open_attempts, failures = s.diag.open_failures,
@@ -494,10 +513,10 @@ static void engine_refresh_snapshot(GcBt *bt)
         memcpy(s.diag.last_failure, failure, sizeof failure);
         if (!r->measured) s.diag.iface = -1;
     }
-    s.diag.radio_open = bt->host != NULL;
+    s.diag.radio_open = radio_open;
     s.diag.at_sample_ms = now_ms();
 
-    if (bt->host) {
+    if (radio_open) {
         s.pairing = host_pairing_left(bt->host);
         int n = host_paired_count(bt->host);
         for (int i = 0; i < n && s.paired_count < GC_BT_DB_MAX; ++i) {
@@ -670,10 +689,7 @@ int gc_bt_stop_checked(GcBt *bt)
         bt->host = NULL;
     }
     if (bt->retained_hci_owned) {
-        if (!bt->retained_hci.ops || !bt->retained_hci.ops->close_checked) return -1;
-        if (bt->retained_hci.ops->release_blocker &&
-            bt->retained_hci.ops->release_blocker(bt->retained_hci.ctx)) return -1;
-        if (bt->retained_hci.ops->close_checked(bt->retained_hci.ctx) != 0) return -1;
+        if (close_hci_checked(&bt->retained_hci) != 0) return -1;
         bt->retained_hci_owned = 0;
     }
     if (bt->log_owned) {
@@ -706,6 +722,7 @@ int gc_bt_pair(GcBt *bt, int seconds)
     if (seconds <= 0) seconds = BT_PAIR_SECONDS;
     pthread_mutex_lock(&bt->lock);
     bt->req_pair_seconds = seconds;
+    if (bt->state == BT_FAILED) bt->req_retry = 1;
     pthread_mutex_unlock(&bt->lock);
     return 0;
 }

@@ -72,9 +72,13 @@ Opens a live page for orientation quaternion, gravity, and gyroscope values from
 
 Opens a page for testing the large and small DualSense rumble motors, pulse timing, and repetition. See [DualSense Tools](DualSense-Tools.md).
 
-## Wireless DS4
+## Bluetooth in the GhosttoothAPI Toolbox
 
-Enables paired DualShock 4 input through the selected profile. The status shows connected controllers and active game routes. Use **Refresh status** after changing connections.
+Open **Bluetooth → Pair controller** in the Toolbox. With the controller off and its USB cable disconnected, hold **SHARE + PS** on a DualShock 4 or **Create + PS** on a DualSense until the light bar blinks.
+
+**Connected to Ghostcontrol** counts links managed by the Ghostcontrol service. A controller paired in the PS5 system settings can navigate the console independently. Check the virtual slots separately to see whether Ghostcontrol is streaming input.
+
+For a connection report, include the firmware and controller model, a screenshot of the Toolbox Bluetooth status, and `app-service.log`, `vpad.log`, and `bt/bluetooth.log` from `/data/ghostcontrol-app-service/`, if present. Remove identifiers if sharing the logs publicly.
 
 ## GhostPad Remote Input
 

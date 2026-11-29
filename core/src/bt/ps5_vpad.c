@@ -1,8 +1,19 @@
 #include "ps5_vpad.h"
+#include "vpad_klog_evidence_r8.h"
+#include "vpad_tcp_health_r10.h"
+#include "vpad_add_param_r9.h"
+#include "vpad_trace_gate_r9.h"
 #include "host.h"
 #include "log.h"
 #include "util.h"
+#ifndef GC_VPAD_RUMBLE_READBACK
+#define GC_VPAD_RUMBLE_READBACK 0
+#endif
+#if GC_VPAD_RUMBLE_READBACK
+#include "vpad_rumble_rs.h"
+#endif
 
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <netinet/in.h>
@@ -77,6 +88,11 @@ int32_t scePadReadState(int32_t handle, ScePadData *data);
 int32_t scePadVirtualDeviceAddDevice(void *param, int32_t deviceType);
 int32_t scePadVirtualDeviceInsertData(int32_t handle, const void *data);
 int32_t scePadVirtualDeviceDeleteDevice(int32_t handle);
+#if GC_VPAD_RUMBLE_READBACK
+/* PR34: only the libScePad stub has been shown to export this name.
+ * Declaration/ABI on PS5 FW11.60 remains unverified; default feature OFF. */
+int32_t scePadVirtualDeviceGetRemoteSetting(int32_t handle, void *data, uint64_t size);
+#endif
 
 /* From the payload SDK (ps5/kernel.h). */
 uint64_t kernel_get_ucred_authid(pid_t pid);
@@ -97,9 +113,35 @@ int sceKernelSendNotificationRequest(int, notify_request *, size_t, int);
 
 #define T_IDENTIFY      3000    /* AddDevice to its DEVICE_ADDED line */
 #define T_AMBIGUITY      300    /* after a match, watch for a second one */
+#define T_TCP_PREFLIGHT_DEADLINE 2500
 #define LINE_MAX_LEN    1024
 
-enum { VP_FREE, VP_QUEUED, VP_PENDING, VP_READY, VP_FAILED, VP_UNCERTAIN, VP_DELETE_FAILED };
+/* PREFLIGHT has only an opened log socket: AddDevice has NOT been called. */
+         enum { VP_FREE, VP_QUEUED, VP_PREFLIGHT, VP_PENDING, VP_READY, VP_FAILED, VP_UNCERTAIN, VP_DELETE_FAILED };
+
+/* GH5 R6: observation only. Never infer a handle or reset a quarantined slot.
+ * Transitions and low-frequency snapshots distinguish queued, failed and
+ * ambiguous virtual-device states without changing lifecycle semantics. */
+#ifndef GC_VPAD_TEST_TRACE
+#define GC_VPAD_TEST_TRACE 0
+#endif
+#if GC_VPAD_TEST_TRACE
+static const char *gc_vpad_state_name(int st)
+{
+    switch (st) {
+    case VP_FREE: return "FREE";
+    case VP_QUEUED: return "QUEUED";
+    case VP_PREFLIGHT: return "PREFLIGHT";
+    case VP_PENDING: return "PENDING";
+    case VP_READY: return "READY";
+    case VP_FAILED: return "FAILED";
+    case VP_UNCERTAIN: return "UNCERTAIN";
+    case VP_DELETE_FAILED: return "DELETE_FAILED";
+    default: return "INVALID";
+    }
+}
+#endif
+
 
 typedef struct {
     int st;
@@ -107,6 +149,8 @@ typedef struct {
     int32_t handle;
     uint64_t dev;
     uint32_t reject_count;      /* consecutive InsertData refusals (prompt rejects are transient) */
+    int insert_confirmed;       /* first accepted InsertData, reset per virtual device */
+    int add_attempted;          /* irreversible VDA attempt fence: no retry after API call */
 } vslot;
 
 static mbus_bind_fn g_bind;
@@ -117,6 +161,21 @@ static vslot g_slot[HOST_MAX_PADS];
 /* The identification under way: one at a time, so a DEVICE_ADDED line can
  * only belong to the device just asked for. */
 static int g_pending = -1;
+/* Pre-AddDevice TCP observation. A quiet TCP server is NOT considered broken:
+ * no event may be emitted before AddDevice. This is evidence only. */
+#ifndef GC_GH5_TCP_PREFLIGHT_MS
+#define GC_GH5_TCP_PREFLIGHT_MS 0
+#endif
+#ifndef GC_GH5_TCP_ONLY
+#define GC_GH5_TCP_ONLY 0
+#endif
+#if GC_GH5_TCP_PREFLIGHT_MS < 0 || GC_GH5_TCP_PREFLIGHT_MS > 1500
+#error "GC_GH5_TCP_PREFLIGHT_MS must be between 0 and 1500"
+#endif
+static int g_preflight_slot = -1;
+static long g_preflight_since_ms;
+static uint64_t g_pre_bytes, g_pre_lines, g_pre_mbus, g_pre_added;
+static long g_preflight_elapsed_ms;
 static long g_t_add, g_t_match;
 static int g_matches;
 static uint64_t g_match_dev;
@@ -124,6 +183,53 @@ static int g_log_fd = -1, g_log_is_dev;
 static int g_log_close_uncertain;
 static char g_line[LINE_MAX_LEN];
 static size_t g_line_len;
+/* The MBus event is eligible only when a complete newline-terminated line fits. */
+static int g_line_overflow;
+static uint64_t g_line_dropped;
+/* Per-AddDevice window counters: distinguish no kernel-log traffic from a
+ * delivered event that the parser rejected. */
+static uint64_t g_log_bytes, g_log_lines, g_log_mbus_events;
+static uint64_t g_log_device_added;
+static int g_log_eof, g_log_read_errno;
+/* GH5 R8: measured only inside the AddDevice identification window. */
+static long g_log_first_byte_ms = -1;
+static long g_log_last_byte_ms = -1;
+static int32_t g_add_result;
+#if GC_VPAD_TEST_TRACE
+static int g_trace_last_state[HOST_MAX_PADS];
+static long g_trace_last_ms[HOST_MAX_PADS];
+static long g_trace_last_quarantine_notice[HOST_MAX_PADS];
+static void gc_vpad_trace_snapshot(long now)
+{
+    int i;
+    for (i = 0; i < HOST_MAX_PADS; ++i) {
+        const vslot *v = &g_slot[i];
+        /* Rate limit by state + five seconds; quiet for entirely FREE slots. */
+        if (v->st == VP_FREE) {
+            g_trace_last_state[i] = VP_FREE;
+            continue;
+        }
+        if (g_trace_last_state[i] == v->st &&
+            now >= g_trace_last_ms[i] && now - g_trace_last_ms[i] < 5000)
+            continue;
+        g_trace_last_state[i] = v->st;
+        g_trace_last_ms[i] = now;
+        log_line("GH5_VDA_R6 state slot=%d state=%s pending=%d remove_when_found=%d "
+                 "matches=%d add_rc=%#x log_source=%s log_bytes=%llu "
+                 "log_lines=%llu device_added=%llu eof=%d read_errno=%d "
+                 "identity_quarantined=%d",
+                 i, gc_vpad_state_name(v->st), g_pending,
+                 v->remove_when_found, g_matches, (unsigned)g_add_result,
+                 g_log_fd < 0 ? "none" : (g_log_is_dev ? "devklog" : "tcp3232"),
+                 (unsigned long long)g_log_bytes,
+                 (unsigned long long)g_log_lines,
+                 (unsigned long long)g_log_device_added,
+                 g_log_eof, g_log_read_errno,
+                 v->st == VP_UNCERTAIN || v->st == VP_DELETE_FAILED);
+    }
+}
+#endif
+
 
 /* Raw sensor counts to physical units, uncalibrated: Sony pads report
  * 8192 counts per g and 1024 per degree per second. */
@@ -154,11 +260,52 @@ void notify(const char *fmt, ...)
  *     nothing taken from it is lost;
  *   - if neither answers with the expected lines, nothing is bound. */
 
+/* Experimental variant: a regular file opts in to the direct /dev/klog reader.
+ * Never auto-fallback on TCP silence: /dev/klog may be single-consumer.
+ * The marker is NOT included with the default VDA activation marker. */
+#ifndef GC_GH5_KLOG_DEV_OPTIN
+#define GC_GH5_KLOG_DEV_OPTIN 0
+#endif
+#define GC_GH5_KLOG_DEV_MARKER "/data/ghostcontrol-app-service/gh5-klog-device.enable"
 static int log_source_open(void)
 {
     struct sockaddr_in sin;
     int fd;
     if (g_log_close_uncertain || g_log_fd >= 0) return -1;
+#if GC_GH5_KLOG_DEV_OPTIN
+    {
+        struct stat marker;
+        if (lstat(GC_GH5_KLOG_DEV_MARKER, &marker) == 0) {
+            if (!S_ISREG(marker.st_mode)) {
+                log_line("GH5_KLOG_R8 direct marker not regular; refusing identification path=%s",
+                         GC_GH5_KLOG_DEV_MARKER);
+                return -1;
+            }
+            fd = open("/dev/klog", O_RDONLY | O_NONBLOCK);
+            if (fd < 0) {
+                int e = errno;
+                log_line("GH5_KLOG_R8 direct /dev/klog requested but open failed errno=%d (%s); "
+                         "no TCP fallback, no AddDevice", e, strerror(e));
+                log_line("GH5_KLOG_R9 source=devklog open_state=%s errno=%d "
+                         "AddDevice_called=0; no virtual-device identity was requested",
+                         e == EBUSY ? "LOCKED_BY_ANOTHER_READER" : "OPEN_FAILED", e);
+                return -1;
+            }
+            g_log_is_dev = 1;
+            log_line("GH5_KLOG_R8 direct /dev/klog explicitly requested; "
+                     "single-reader device: avoid concurrent kernel log consumers");
+            log_line("vpad: kernel log source=/dev/klog fd=%d", fd);
+            return fd;
+        }
+        if (errno != ENOENT) {
+            int e = errno;
+            log_line("GH5_KLOG_R8 direct marker inspection failed errno=%d (%s); "
+                     "no AddDevice", e, strerror(e));
+            return -1;
+        }
+        log_line("GH5_KLOG_R8 direct marker absent; using standard TCP-first log selection");
+    }
+#endif
     fd = socket(AF_INET, SOCK_STREAM, 0);
 
     if (fd >= 0) {
@@ -167,19 +314,33 @@ static int log_source_open(void)
         sin.sin_port = htons(3232);
         sin.sin_addr.s_addr = inet_addr("127.0.0.1");
         if (connect(fd, (struct sockaddr *)&sin, sizeof sin) == 0) {
-            fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+            const int flags = fcntl(fd, F_GETFL);
+            if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+                log_line("vpad: TCP kernel log nonblocking setup failed: errno %d", errno);
+                if (close(fd) != 0) g_log_close_uncertain = 1;
+                return -1;
+            }
             g_log_is_dev = 0;
+            log_line("vpad: kernel log source=TCP 127.0.0.1:3232 fd=%d", fd);
+            log_line("GH5_KLOG_R9 TCP_CONNECTED endpoint=127.0.0.1:3232 "
+                     "provider_payload_unverified=1");
             return fd;
         }
         if (close(fd) != 0) { g_log_close_uncertain = 1; return -1; }
     }
+#if GC_GH5_TCP_ONLY
+    log_line("GH5_TCP_R10 TCP_ONLY: TCP server unavailable; /dev/klog fallback disabled; AddDevice not called");
+    return -1;
+#else
     fd = open("/dev/klog", O_RDONLY | O_NONBLOCK);
     if (fd >= 0) {
         g_log_is_dev = 1;
+        log_line("vpad: kernel log source=/dev/klog fd=%d", fd);
         return fd;
     }
     log_line("vpad: no kernel log (no server on 3232, /dev/klog errno %d)", errno);
     return -1;
+#endif
 }
 
 static void log_source_close(void)
@@ -190,59 +351,178 @@ static void log_source_close(void)
     }
     g_log_fd = -1;
     g_line_len = 0;
+    g_line_overflow = 0;
+}
+
+/* V12: reject partial/overflowing IDs; a numeric prefix is not an identity.
+ * Keep exactly the known legacy [DeviceId:0x...] and newer deviceId=0x...
+ * encodings. This is safety validation, not evidence that the klog is live. */
+static int vpad_id_field_end(unsigned char c)
+{
+    return c == '\0' || c == ' ' || c == '\t' || c == '\r' ||
+           c == '\n' || c == ',' || c == ']' || c == '}' ||
+           c == ')' || c == ';';
+}
+
+static int vpad_identifier_byte(unsigned char c)
+{
+    return isalnum(c) || c == '_';
+}
+
+/* Match field names at token boundaries. */
+static const char *vpad_token_after(const char *line, const char *token, int whole_word)
+{
+    const size_t length = strlen(token);
+    const char *p = line;
+    while ((p = strstr(p, token)) != NULL) {
+        if ((p == line || !vpad_identifier_byte((unsigned char)p[-1])) &&
+            (!whole_word || !vpad_identifier_byte((unsigned char)p[length])))
+            return p + length;
+        ++p;
+    }
+    return NULL;
 }
 
 static uint64_t hex_after(const char *s, const char *key)
 {
-    const char *p = strstr(s, key);
-    uint64_t v = 0;
-    int digits = 0;
+    const char *p = vpad_token_after(s, key, 1);
+    uint64_t value = 0;
+    unsigned digits = 0;
 
     if (!p) return 0;
-    p += strlen(key);
-    while (*p == ':' || *p == '=' || *p == ' ') p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != ':' && *p != '=') return 0;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
     if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
-    while (isxdigit((unsigned char)*p) && digits++ < 16) {
-        char c = *p++;
-        v = v << 4 | (uint64_t)(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
+    while (isxdigit((unsigned char)*p)) {
+        const unsigned char c = (unsigned char)*p++;
+        if (++digits > 16) return 0;
+        value = (value << 4) | (uint64_t)(c <= '9' ? c - '0' :
+                                             (c | 0x20) - 'a' + 10);
     }
-    return v;
+    if (digits == 0 || !vpad_id_field_end((unsigned char)*p)) return 0;
+    return value;
 }
 
-/* A virtual DualSense appearing:
- *   SCE_MBUS_EVENT_DEVICE_ADDED [DeviceId:0x...][type:1][subType:22]
- *   [capabilityBattery:0]...
- * A real pad reports a battery, so a line saying otherwise is not ours. */
+/* MBus deviceType defaults to decimal; hexadecimal requires 0x. */
+static int vpad_number_is(const char *line, const char *field, unsigned want)
+{
+    const char *p = vpad_token_after(line, field, 0);
+    char *end;
+    int base = 10;
+    unsigned long value;
+
+    if (!p) return 0;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (!isdigit((unsigned char)*p)) return 0;
+    /* Decimal is the default, even with leading zeroes (e.g. 022 == 22).
+     * Hexadecimal is explicit and must carry its 0x prefix. */
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) base = 16;
+    value = strtoul(p, &end, base);
+    return end != p && value == want && vpad_id_field_end((unsigned char)*end);
+}
+
+/* Accept both supported MBus formats. */
 static uint64_t virtual_device_in(const char *line)
 {
     const char *bat;
-
-    if (!strstr(line, "DEVICE_ADDED") || !strstr(line, "type:1") || !strstr(line, "subType:22"))
+    const int old_format = vpad_number_is(line, "type:", 1) &&
+                           vpad_number_is(line, "subType:", 22);
+    const int new_format = vpad_number_is(line, "deviceType=", 22);
+    if (!vpad_token_after(line, "DEVICE_ADDED", 1) || (!old_format && !new_format))
         return 0;
-    bat = strstr(line, "capabilityBattery:");
-    if (bat && bat[18] != '0') return 0;
-    return hex_after(line, "DeviceId");
+    bat = vpad_token_after(line, "capabilityBattery:", 0);
+    if (bat) {
+        while (*bat == ' ' || *bat == '\t') bat++;
+        if (*bat != '0' || !vpad_id_field_end((unsigned char)bat[1])) return 0;
+    }
+    return hex_after(line, new_format ? "deviceId" : "DeviceId");
 }
 
-/* Reads what the log has, a bounded amount per call. */
-static void log_source_read(void)
+enum { LINE_DROP_OVERLONG = 1, LINE_DROP_BINARY };
+
+/* Return success after draining the nonblocking log source. */
+static int log_source_read(void)
 {
     char buf[1024];
     int rounds;
 
     for (rounds = 0; rounds < 8 && g_log_fd >= 0; rounds++) {
         ssize_t n = read(g_log_fd, buf, sizeof buf), i;
-        if (n <= 0) return;
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 1;
+            if (n == 0) {
+                g_log_eof = 1;
+                static int noted_eof;
+                if (!noted_eof++) log_line("vpad: kernel log EOF source=%s",
+                                           g_log_is_dev ? "/dev/klog" : "TCP");
+            } else {
+                g_log_read_errno = errno;
+                log_line("vpad: kernel log read error source=%s errno=%d (%s)",
+                         g_log_is_dev ? "/dev/klog" : "TCP", errno, strerror(errno));
+            }
+            return 0;
+        }
+        g_log_bytes += (uint64_t)n;
+        if (g_pending >= 0) {
+            const long received_at = now_ms();
+            if (g_log_first_byte_ms < 0) g_log_first_byte_ms = received_at;
+            g_log_last_byte_ms = received_at;
+        }
         for (i = 0; i < n; i++) {
             uint64_t dev;
-            if (buf[i] != '\n' && g_line_len < sizeof g_line - 1) {
+            if (buf[i] != '\n') {
+                /* Never synthesize a newline when the finite buffer fills.
+                 * Drop the entire overlong physical line, including any
+                 * valid-looking DEVICE_ADDED prefix, until its actual LF. */
+                if (g_line_overflow) continue;
+                if (buf[i] == '\0') {
+                    g_line_overflow = LINE_DROP_BINARY;
+                    continue;
+                }
+                if (g_line_len >= sizeof g_line - 1) {
+                    g_line_overflow = LINE_DROP_OVERLONG;
+                    continue;
+                }
                 g_line[g_line_len++] = buf[i];
+                continue;
+            }
+            if (g_line_overflow) {
+                const char *reason = g_line_overflow == LINE_DROP_BINARY ?
+                    "line_binary_dropped" : "line_overlong_dropped";
+                g_line_overflow = 0;
+                g_line_len = 0;
+                if (++g_line_dropped == 1 || g_line_dropped % 32 == 0)
+                    log_line("GH5_MBUS_R11 %s total=%llu; "
+                             "no DEVICE_ADDED candidate accepted",
+                             reason, (unsigned long long)g_line_dropped);
                 continue;
             }
             g_line[g_line_len] = '\0';
             g_line_len = 0;
+            ++g_log_lines;
+            const int added = vpad_token_after(g_line, "DEVICE_ADDED", 1) != NULL;
+            const int removed = vpad_token_after(g_line, "DEVICE_REMOVED", 1) != NULL;
+            if (added) ++g_log_device_added;
             if (g_log_is_dev) log_line("klog: %s", g_line);  /* kept, not lost */
-            dev = virtual_device_in(g_line);
+            if (added || removed) {
+                ++g_log_mbus_events;
+                log_line("vpad: MBus raw source=%s line=%s",
+                         g_log_is_dev ? "/dev/klog" : "TCP", g_line);
+                dev = added ? virtual_device_in(g_line) : 0;
+                if (dev)
+                    log_line("vpad: MBus parsed DEVICE_ADDED DeviceId=%#llx format=%s pending=%d",
+                             (unsigned long long)dev,
+                             vpad_number_is(g_line, "deviceType=", 22) ? "new-deviceType" : "legacy",
+                             g_pending);
+                else if (added)
+                    log_line("vpad: MBus DEVICE_ADDED not matched by DualSense filter pending=%d",
+                             g_pending);
+            } else {
+                dev = 0;
+            }
             if (!dev || g_pending < 0) continue;
             if (g_matches == 0) {
                 g_match_dev = dev;
@@ -251,6 +531,7 @@ static void log_source_read(void)
             if (g_matches == 0 || dev != g_match_dev) g_matches++;
         }
     }
+    return 0;
 }
 
 /* ---- users and privileges ---------------------------------------------------- */
@@ -436,23 +717,106 @@ int vpad_init(void)
 
 /* ---- virtual pads ----------------------------------------------------------- */
 
+int vpad_add_is_quarantined(int slot)
+{
+    return slot >= 0 && slot < HOST_MAX_PADS &&
+           (g_slot[slot].st == VP_UNCERTAIN || g_slot[slot].st == VP_DELETE_FAILED);
+}
+
 int vpad_add(int slot)
 {
-    if (!g_ready || slot < 0 || slot >= HOST_MAX_PADS) return 0;
-    if (g_slot[slot].st != VP_FREE && g_slot[slot].st != VP_FAILED) return 0;
+    if (!g_ready || slot < 0 || slot >= HOST_MAX_PADS) {
+#if GC_VPAD_TEST_TRACE
+        log_line("GH5_VDA_R6 queue refused slot=%d backend_ready=%d range_ok=%d",
+                 slot, g_ready, slot >= 0 && slot < HOST_MAX_PADS);
+#endif
+        return 0;
+    }
+    if (g_slot[slot].st != VP_FREE && g_slot[slot].st != VP_FAILED) {
+#if GC_VPAD_TEST_TRACE
+        /* Quarantined slots cannot be retried by handle. */
+        if (vpad_add_is_quarantined(slot)) {
+            /* Rate-limit repeated quarantine notices. */
+            const long current = now_ms();
+            long *last = &g_trace_last_quarantine_notice[slot];
+            if (gc_vpad_quarantine_notice_due_r9(current, last)) {
+                log_line("GH5_VDA_R9 queue refused slot=%d quarantine=%s; "
+                         "device identity unknown, do not retry before full exit/reboot",
+                         slot, gc_vpad_state_name(g_slot[slot].st));
+            }
+        }
+#endif
+        return 0;
+    }
     memset(&g_slot[slot], 0, sizeof g_slot[slot]);
     g_slot[slot].st = VP_QUEUED;
     g_slot[slot].handle = -1;
+    g_slot[slot].add_attempted = 0;
+#if GC_VPAD_TEST_TRACE
+    g_trace_last_quarantine_notice[slot] = 0;
+    log_line("GH5_VDA_R6 queued slot=%d; AddDevice has NOT been called yet", slot);
+#endif
     return 1;
+}
+
+/* Preserve the established AddDevice parameters and preflight order. */
+static void start_adddevice_after_drain(int slot)
+{
+    int32_t param[8];
+    int32_t r;
+    g_pre_bytes = g_log_bytes;
+    g_pre_lines = g_log_lines;
+    g_pre_mbus = g_log_mbus_events;
+    g_pre_added = g_log_device_added;
+    log_line("GH5_TCP_R10 pre_add source=%s preflight_ms=%ld pre_bytes=%llu pre_lines=%llu pre_mbus=%llu pre_device_added=%llu "
+             "evidence_only=1", g_log_is_dev ? "devklog" : "tcp3232",
+             g_preflight_elapsed_ms, (unsigned long long)g_pre_bytes,
+             (unsigned long long)g_pre_lines, (unsigned long long)g_pre_mbus,
+             (unsigned long long)g_pre_added);
+    g_line[0] = '\0';
+    g_line_overflow = 0;
+    g_log_bytes = g_log_lines = g_log_mbus_events = g_log_device_added = 0;
+    g_log_eof = g_log_read_errno = 0;
+    g_log_first_byte_ms = g_log_last_byte_ms = -1;
+    g_matches = 0;
+    g_match_dev = 0;
+
+    /* Keep the existing parameter-layout comparison. */
+    /* The precision variant uses zeroed reserved fields. */
+    gc_vpad_prepare_add_param_r9(param, GC_GH5_VDA_ZERO_RESERVED);
+#if GC_VPAD_TEST_TRACE
+    log_line("GH5_VDA_R9 AddDevice param_layout=%s size=%d unassigned_user=%d "
+             "reserved=%08x %08x %08x %08x %08x %08x",
+             GC_GH5_VDA_ZERO_RESERVED ? "zero" : "sentinel-r8",
+             (int)param[0], (int)param[1],
+             (unsigned)param[2], (unsigned)param[3], (unsigned)param[4],
+             (unsigned)param[5], (unsigned)param[6], (unsigned)param[7]);
+#endif
+    /* Any AddDevice call may create an object; fence retries before invoking it. */
+    g_slot[slot].add_attempted = 1;
+    r = scePadVirtualDeviceAddDevice(param, VIRTUAL_DEVICE_DUALSENSE);
+    g_add_result = r;
+#if GC_VPAD_TEST_TRACE
+    if ((uint32_t)r == 0x803B0006u)
+        log_line("GH5_VDA_R9 AddDevice rc=%#x class=ASSIGNMENT_PENDING_CANDIDATE; "
+                 "not a confirmed device on PS5 11.60; requires DEVICE_ADDED",
+                 (unsigned)r);
+    else if (r != 0)
+        log_line("GH5_VDA_R9 AddDevice nonzero slot=%d result=%#x; "
+                 "do not assume that a virtual device was created",
+                 slot, (unsigned)r);
+#endif
+    log_line("slot %d: AddDevice %#x, block %08x %08x %08x %08x %08x %08x", slot, (unsigned)r,
+             (unsigned)param[2], (unsigned)param[3], (unsigned)param[4], (unsigned)param[5],
+             (unsigned)param[6], (unsigned)param[7]);
+    g_pending = slot;
+    g_t_add = now_ms();
+    g_slot[slot].st = VP_PENDING;
 }
 
 static void start_identification(int slot)
 {
-    int32_t param[8];
-    int32_t r;
-    int i;
-
-    if (g_user == -1) g_user = main_user();     /* signed in since */
+    if (g_user == -1) g_user = main_user(); /* signed in since */
     if (g_user == -1) {
         log_line("slot %d: nobody signed in, no virtual pad", slot);
         g_slot[slot].st = VP_FAILED;
@@ -469,39 +833,144 @@ static void start_identification(int slot)
         g_slot[slot].st = VP_FAILED;
         return;
     }
-    log_source_read();                  /* what came before is not ours */
-    g_matches = 0;
-    g_match_dev = 0;
-
-    /* The parameter block as the PS5 accepts it: size 32, user 1,
-     * the rest marked so that a call writing into it shows in the log. */
-    for (i = 0; i < 8; i++) param[i] = (int32_t)0xDEADBEEF;
-    param[0] = (int32_t)sizeof param;
-    param[1] = 1;
-    r = scePadVirtualDeviceAddDevice(param, VIRTUAL_DEVICE_DUALSENSE);
-    log_line("slot %d: AddDevice %#x, block %08x %08x %08x %08x %08x %08x", slot, (unsigned)r,
-             (unsigned)param[2], (unsigned)param[3], (unsigned)param[4], (unsigned)param[5],
-             (unsigned)param[6], (unsigned)param[7]);
-    g_pending = slot;
-    g_t_add = now_ms();
-    g_slot[slot].st = VP_PENDING;
+    g_log_bytes = g_log_lines = g_log_mbus_events = g_log_device_added = 0;
+    g_log_eof = g_log_read_errno = 0;
+    g_preflight_elapsed_ms = 0;
+#if GC_GH5_TCP_PREFLIGHT_MS > 0
+    if (!g_log_is_dev) {
+        g_preflight_slot = slot;
+        g_preflight_since_ms = now_ms();
+        g_slot[slot].st = VP_PREFLIGHT;
+        log_line("GH5_TCP_R10 preflight_begin slot=%d duration_ms=%d drain_deadline_ms=%d source=tcp3232 "
+                 "no_AddDevice_yet=1", slot, GC_GH5_TCP_PREFLIGHT_MS, T_TCP_PREFLIGHT_DEADLINE);
+        return;
+    }
+#endif
+    if (!log_source_read() || g_line_len || g_line_overflow) {
+        log_line("slot %d: kernel log not ready for identification (eof=%d read_errno=%d partial=%zu); AddDevice not called",
+                 slot, g_log_eof, g_log_read_errno, g_line_len);
+        log_source_close();
+        g_slot[slot].st = VP_FAILED;
+        return;
+    }
+    start_adddevice_after_drain(slot);
 }
 
-static void finish_identification(long now)
+/* Continue without sleeping in vpad_poll. */
+static void poll_preflight(long now)
+{
+    const int slot = g_preflight_slot;
+    if (slot < 0) return;
+    const int drained = log_source_read();
+    const long elapsed = now - g_preflight_since_ms;
+    const int partial = g_line_len != 0 || g_line_overflow;
+    const char *failure = NULL;
+    if (g_log_eof || g_log_read_errno)
+        failure = "LOG_READ_ERROR";
+    else if ((!drained || partial) && elapsed >= T_TCP_PREFLIGHT_DEADLINE)
+        failure = partial ? "PARTIAL_LINE" : "DRAIN_DEADLINE";
+    else if (!drained || partial || elapsed < GC_GH5_TCP_PREFLIGHT_MS)
+        return;
+    if (failure) {
+        log_line("GH5_TCP_R10 preflight_aborted slot=%d reason=%s bytes=%llu partial=%zu "
+                 "eof=%d read_errno=%d; AddDevice_called=0", slot, failure,
+                 (unsigned long long)g_log_bytes, g_line_len, g_log_eof, g_log_read_errno);
+        g_preflight_slot = -1;
+        log_source_close();
+        g_slot[slot].st = VP_FAILED;
+        return;
+    }
+    g_preflight_elapsed_ms = elapsed;
+    if (g_log_bytes == 0)
+        log_line("GH5_TCP_R10 preflight_result=SILENT_UNPROVEN "
+                 "note=quiet_before_AddDevice_is_not_provider_failure");
+    else
+        log_line("GH5_TCP_R10 preflight_result=PAYLOAD_OBSERVED bytes=%llu lines=%llu",
+                 (unsigned long long)g_log_bytes, (unsigned long long)g_log_lines);
+    g_preflight_slot = -1;
+    start_adddevice_after_drain(slot);
+}
+
+static void finish_identification(long now, int drained)
 {
     vslot *v = &g_slot[g_pending];
     int slot = g_pending;
     int32_t r;
+    /* Require a complete log record before accepting a unique candidate. */
+    const int incomplete = !drained || g_log_eof || g_log_read_errno ||
+                           g_line_len != 0 || g_line_overflow;
+    const int within_window = now - g_t_add < T_IDENTIFY;
 
-    if (g_matches == 0 && now - g_t_add < T_IDENTIFY) return;
-    if (g_matches == 1 && now - g_t_match < T_AMBIGUITY && now - g_t_add < T_IDENTIFY) return;
+    if (g_matches == 0 && within_window) return;
+    if (g_matches == 1 && within_window &&
+        (incomplete || now - g_t_match < T_AMBIGUITY)) return;
 
     g_pending = -1;
+#if GC_VPAD_TEST_TRACE
+    log_line("GH5_VDA_R6 identification_decision slot=%d candidates=%d "
+             "unique_dev=%#llx add_rc=%#x",
+             slot, g_matches, (unsigned long long)g_match_dev,
+             (unsigned)g_add_result);
+#endif
+    log_line("vpad: slot %d identification source=%s add_rc=%#x bytes=%llu lines=%llu device_added=%llu mbus_events=%llu candidates=%d eof=%d read_errno=%d",
+             slot, g_log_is_dev ? "/dev/klog" : "TCP:3232", (unsigned)g_add_result,
+             (unsigned long long)g_log_bytes, (unsigned long long)g_log_lines,
+             (unsigned long long)g_log_device_added,
+             (unsigned long long)g_log_mbus_events, g_matches, g_log_eof, g_log_read_errno);
+    {
+        const GcVpadKlogEvidence e = gc_vpad_klog_evidence(
+            g_log_bytes, g_log_lines, g_log_device_added,
+            g_matches, g_log_eof, g_log_read_errno);
+        log_line("GH5_KLOG_R8 evidence=%s source=%s first_byte_delay_ms=%ld "
+                 "last_byte_age_ms=%ld bytes=%llu lines=%llu device_added=%llu "
+                 "matches=%d add_rc=%#x; zero traffic is NOT proof of no device",
+                 gc_vpad_klog_evidence_name(e),
+                 g_log_is_dev ? "devklog" : "tcp3232",
+                 g_log_first_byte_ms < 0 ? -1L : g_log_first_byte_ms - g_t_add,
+                 g_log_last_byte_ms < 0 ? -1L : now - g_log_last_byte_ms,
+                 (unsigned long long)g_log_bytes,
+                 (unsigned long long)g_log_lines,
+                 (unsigned long long)g_log_device_added, g_matches,
+                 (unsigned)g_add_result);
+    }
+    if (!g_log_is_dev) {
+        const GcVpadTcpHealthR10 verdict = gc_vpad_tcp_health_r10(
+            g_pre_bytes, g_log_bytes, g_log_eof, g_log_read_errno);
+        log_line("GH5_TCP_R10 health=%s preflight_ms=%ld pre_bytes=%llu "
+                 "live_bytes=%llu live_lines=%llu live_device_added=%llu "
+                 "live_candidates=%d AddDevice_rc=%#x "
+                 "note=TCP_bytes_do_not_alone_prove_virtual_device_created",
+                 gc_vpad_tcp_health_name_r10(verdict), g_preflight_elapsed_ms,
+                 (unsigned long long)g_pre_bytes, (unsigned long long)g_log_bytes,
+                 (unsigned long long)g_log_lines, (unsigned long long)g_log_device_added,
+                 g_matches, (unsigned)g_add_result);
+    }
+    if (!g_matches) {
+        if (!g_log_bytes && !g_log_read_errno && !g_log_eof && !g_log_is_dev)
+            log_line("GH5_KLOG_R9 TCP_CONNECTED_BUT_SILENT during identification; "
+                     "server accepting connections does not prove it publishes MBus");
+        if (g_log_read_errno)
+            log_line("vpad: kernel log read failed; check log source before matching");
+        else if (g_log_eof && !g_log_is_dev)
+            log_line("vpad: TCP kernel log stream ended; check klog provider");
+        else if (!g_log_bytes)
+            log_line("vpad: kernel log supplied no bytes; parser was not exercised");
+        else if (!g_log_device_added)
+            log_line("vpad: no DEVICE_ADDED event received during identification");
+        else
+            log_line("vpad: DEVICE_ADDED received but no virtual DualSense matched");
+    }
     log_source_close();
-    if (g_matches != 1) {
-        /* Unknown or ambiguous: nothing is bound, inserted into or deleted. */
-        log_line("slot %d: virtual pad not identified (%d candidates), left alone", slot, g_matches);
+    if (g_matches != 1 || incomplete) {
+        /* Unknown identities must not be bound or deleted. */
+        log_line("slot %d: virtual pad not identified (%d candidates, incomplete_log=%d), left alone",
+                 slot, g_matches, incomplete);
         v->st = VP_UNCERTAIN;
+#if GC_VPAD_TEST_TRACE
+        log_line("GH5_VDA_R6 QUARANTINED slot=%d: unknown virtual identity; "
+                 "no bind, no InsertData, no unsafe DeleteDevice. "
+                 "Perform full service exit or reboot before retrying.", slot);
+#endif
         return;
     }
     v->dev = g_match_dev;
@@ -519,7 +988,7 @@ static void finish_identification(long now)
     log_line("slot %d: device %#llx bound to user %#x: %#x", slot, (unsigned long long)v->dev,
              (unsigned)g_user, (unsigned)r);
     if (r != 0) {
-        /* Rejected bind does not erase our identified device. */
+        /* Retain identified devices after a failed bind. */
         if (scePadVirtualDeviceDeleteDevice(v->handle) != 0)
             v->st = VP_DELETE_FAILED;
         else memset(v, 0, sizeof *v);
@@ -533,9 +1002,16 @@ void vpad_poll(long now)
     int i;
 
     if (!g_ready) return;
+#if GC_VPAD_TEST_TRACE
+    gc_vpad_trace_snapshot(now);
+#endif
+    if (g_preflight_slot >= 0) {
+        poll_preflight(now);
+        return;
+    }
     if (g_pending >= 0) {
-        log_source_read();
-        finish_identification(now);
+        const int drained = log_source_read();
+        finish_identification(now, drained);
         return;
     }
     for (i = 0; i < HOST_MAX_PADS; i++)
@@ -545,10 +1021,33 @@ void vpad_poll(long now)
         }
 }
 
+/* Only failures before AddDevice may release the queued flag. */
+int vpad_retryable(int slot)
+{
+    return slot >= 0 && slot < HOST_MAX_PADS &&
+           g_slot[slot].st == VP_FAILED && !g_slot[slot].add_attempted &&
+           !g_log_close_uncertain && g_log_fd < 0;
+}
+
 int vpad_live(int slot)
 {
     return slot >= 0 && slot < HOST_MAX_PADS && g_slot[slot].st == VP_READY;
 }
+
+/* PR34 4fcb1fb read-back, opt-in ONLY. The header is host-tested, but the
+ * callable API and Bluetooth output are not validated on user's firmware. */
+#if GC_VPAD_RUMBLE_READBACK
+int vpad_rumble(int slot, uint8_t *strong, uint8_t *weak)
+{
+    uint8_t buf[256];
+    if (slot < 0 || slot >= HOST_MAX_PADS || !strong || !weak || !vpad_live(slot))
+        return 0;
+    memset(buf, 0, sizeof buf);
+    if (scePadVirtualDeviceGetRemoteSetting(g_slot[slot].handle, buf, sizeof buf) != 0)
+        return 0;
+    return vpad_rs_decode(buf, sizeof buf, strong, weak);
+}
+#endif
 
 void vpad_update(int slot, const pad_state *st)
 {
@@ -589,11 +1088,7 @@ void vpad_update(int slot, const pad_state *st)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     d.timestamp = (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 
-    /* A rejected insert during the system's 'Who's using this controller?'
-     * prompt is transient; the original project keeps feeding so the prompt
-     * stays navigable. Latching the slot off here softlocked that prompt.
-     * Keep feeding (the device is still ours, deleted normally on removal) and
-     * log the exact code, rate-limited, so a genuinely dead handle is visible. */
+    /* Retry transient insert failures without invalidating an owned pad. */
     {
         int32_t ir = scePadVirtualDeviceInsertData(g_slot[slot].handle, &d);
         if (ir != 0) {
@@ -601,15 +1096,23 @@ void vpad_update(int slot, const pad_state *st)
             if (n == 1u || (n % 600u) == 0u)
                 log_line("slot %d: InsertData refused %#x (count %u), still feeding",
                          slot, (unsigned)ir, n);
-        } else if (g_slot[slot].reject_count) {
-            log_line("slot %d: InsertData recovered after %u refusals", slot,
-                     g_slot[slot].reject_count);
-            g_slot[slot].reject_count = 0;
+        } else {
+            if (!g_slot[slot].insert_confirmed) {
+                log_line("slot %d: first InsertData accepted device=%#llx handle=%#x user=%#x",
+                         slot, (unsigned long long)g_slot[slot].dev,
+                         (unsigned)g_slot[slot].handle, (unsigned)g_user);
+                g_slot[slot].insert_confirmed = 1;
+            }
+            if (g_slot[slot].reject_count) {
+                log_line("slot %d: InsertData recovered after %u refusals", slot,
+                         g_slot[slot].reject_count);
+                g_slot[slot].reject_count = 0;
+            }
         }
     }
 }
 
-/* Removes only what this instance created and identified. */
+/* Delete only identified devices owned by this instance. */
 void vpad_remove(int slot)
 {
     vslot *v;
@@ -624,14 +1127,26 @@ void vpad_remove(int slot)
         log_line("slot %d: virtual DualSense removed", slot);
         memset(v, 0, sizeof *v);
         break;
+    case VP_PREFLIGHT:
+        /* No AddDevice has been called; cancelling this state is safe. */
+        if (g_preflight_slot == slot) {
+            g_preflight_slot = -1;
+            log_source_close();
+            log_line("GH5_TCP_R10 preflight_cancelled slot=%d no_AddDevice=1", slot);
+        }
+        memset(v, 0, sizeof *v);
+        break;
     case VP_PENDING:
         v->remove_when_found = 1;       /* finish_identification deletes it */
         break;
     case VP_DELETE_FAILED:
-        /* Delete may have consumed the device despite its error. A retained
-         * numeric handle is not authority to retry against a reused device. */
+        /* A failed delete leaves the handle quarantined. */
         break;
     case VP_UNCERTAIN:
+#if GC_VPAD_TEST_TRACE
+        log_line("GH5_VDA_R6 remove ignored slot=%d identity=UNCERTAIN "
+                 "(unknown device deliberately untouched)", slot);
+#endif
         break; /* Never delete or forget unknown, ambiguous or rejected input. */
     default:
         memset(v, 0, sizeof *v);
@@ -705,7 +1220,14 @@ const char *vpad_release_blocker(void)
 }
 int vpad_shutdown_checked(void)
 {
-    if (vpad_release_blocker()) return -1;
+    const char *blocker = vpad_release_blocker();
+    if (blocker) {
+#if GC_VPAD_TEST_TRACE
+        log_line("GH5_VDA_R6 shutdown blocked reason=%s; "
+                 "do not assume the service has exited", blocker);
+#endif
+        return -1;
+    }
     for (int i = 0; i < HOST_MAX_PADS; ++i) {
         vpad_remove(i);
         if (g_slot[i].st != VP_FREE) return -1;

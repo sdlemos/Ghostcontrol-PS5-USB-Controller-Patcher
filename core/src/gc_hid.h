@@ -26,6 +26,10 @@ typedef struct {
     int numbered;
     unsigned axes;
     unsigned features;
+    /* GH5-specific default button order; HID usages/profile data stay intact. */
+    int ps3_gh_guitar;
+    int dualshock3_layout;
+    int ps2_twin_usb;
 } GcHidLayout;
 
 typedef struct {
@@ -42,6 +46,9 @@ typedef struct {
 
 /* Accept gamepad/joystick application collections, never keyboard/mouse data. */
 int gc_hid_parse_descriptor(const uint8_t *data, size_t size, GcHidLayout *layout);
+void gc_hid_set_device(GcHidLayout *layout, uint16_t vid, uint16_t pid);
+/* The Twin USB layout exposes two ports on one endpoint. Use port 1 only. */
+int gc_hid_accepts_report(const GcHidLayout *layout, const uint8_t *data, size_t size);
 int gc_hid_input(const GcHidLayout *layout, const uint8_t *data, size_t size,
                  ScePadData *pad);
 int gc_hid_input_profile(const GcHidLayout *layout, const uint8_t *data,

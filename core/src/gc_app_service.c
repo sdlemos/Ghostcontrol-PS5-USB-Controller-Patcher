@@ -1135,7 +1135,7 @@ int main(int argc,char **argv)
         }
         pthread_mutex_unlock(&s->mutex);
 #endif
-        struct timespec pause={0,32000000}; nanosleep(&pause,NULL);
+        struct timespec pause={0,8000000}; nanosleep(&pause,NULL);
     }
     if(app_close_checked(s)) {
         /* Returning from main would release the lease via CRT/process exit.

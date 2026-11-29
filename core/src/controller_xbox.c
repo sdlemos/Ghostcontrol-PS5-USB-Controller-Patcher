@@ -146,6 +146,17 @@ int xbox_parse_guide(const uint8_t *buf, uint32_t len,
     return 1;
 }
 
+uint32_t xbox_take_initial_report(XboxControllerState *state,
+                                  uint8_t *report, uint32_t capacity) {
+    if (!state || !report || !state->pending_input_valid) return 0;
+    const uint32_t length = state->pending_input_length;
+    state->pending_input_valid = 0;
+    state->pending_input_length = 0;
+    if (!length || length > capacity) return 0;
+    memcpy(report, state->pending_input, length);
+    return length;
+}
+
 int xbox_requires_powera_rumble_init(uint16_t vid, uint16_t pid) {
     return vid == 0x24c6u &&
            (pid == 0x541au || pid == 0x542au || pid == 0x543au);
@@ -520,6 +531,8 @@ int xbox_gip_handshake(int fd, struct usb_fs_endpoint *eps,
     state->input_count = 0;
     state->cached_pad_valid = 0;
     state->guide_down = 0;
+    state->pending_input_length = 0;
+    state->pending_input_valid = 0;
     state->keep_running = keep_running;
     state->keep_running_context = context;
     if (!state->out_available) return -ENXIO;
@@ -576,7 +589,15 @@ int xbox_gip_handshake(int fd, struct usb_fs_endpoint *eps,
                 }
             } else if (count >= 18 &&
                        state->transfer_input[0] == GIP_CMD_INPUT) {
-                LOG("Xbox handshake done (already streaming)\n");
+                /* GIP reports are change-driven. Consuming this first input
+                 * only to finish setup can lose a held button until it changes.
+                 * Retain the complete bounded report for the normal decoder. */
+                if ((size_t)count <= sizeof state->pending_input) {
+                    memcpy(state->pending_input, state->transfer_input, (size_t)count);
+                    state->pending_input_length = (uint32_t)count;
+                    state->pending_input_valid = 1;
+                }
+                LOG("Xbox handshake done (first INPUT queued, len=%d)\n", count);
                 return 1;
             }
         }

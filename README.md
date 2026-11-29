@@ -1,5 +1,7 @@
 # Ghostcontrol
 
+> **Fork sdlemos — V19.6.** Corrige a guitarra GH5 e o adaptador PS2 Twin USB, inclui o mapa do Wii Remote com e sem Nunchuk e incorpora correções de DS3, DS4 e Bluetooth. [Alterações desde a V2.2.5 beta](docs/V19.6-ALTERACOES.md) · [Guia de uso](docs/V19.6-LEIA-PRIMEIRO.md).
+
 <p align="center">
   <img src="media/brand/icon0.png" alt="App icon" width="140" />
 </p>
@@ -8,7 +10,7 @@
 
 | | |
 |---|---|
-| Current beta | **2.2.2** — native Toolbox title (PPSA62838 lineage) |
+| Upstream reference | **2.2.5-beta** — native Toolbox title (PPSA62838 lineage) |
 | Layout | `core/` service · `ui/` homebrew app · `GhosttoothAPI/` companion ELF |
 | Private dev tree | [`ghostcontrol-toolbox-2.0`](https://github.com/StonedModder/ghostcontrol-toolbox-2.0) (this repo is the clean product mirror) |
 
