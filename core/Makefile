@@ -9,11 +9,11 @@
 PS5_HOST ?= 192.168.69.8
 PORT     ?= 9021
 VERSION  := 2.0.0-dev.1
-TARGET   := out/$(VERSION)/ghostcontrol-core-$(VERSION).elf
+TARGET   := ../GhosttoothAPI/GhosttoothAPI-GH5-precision.elf
 BUILD_DIR := .build
 TEST_DIR  := $(BUILD_DIR)/tests
 TOOLS    := ../tools
-.DEFAULT_GOAL := app-service
+.DEFAULT_GOAL := all
 
 include ../tools/openprospero.mk
 
@@ -36,7 +36,7 @@ LDLIBS  := -lScePad -lSceUserService -lSceNotification -lkernel_sys -ljson-c \
 
 # Userland Bluetooth host (USB-HCI), compiled straight into the service.
 BT_SRC := $(BT)/host.c $(BT)/le.c $(BT)/generic.c $(BT)/profiles.c \
-	$(BT)/hci_usb.c $(BT)/usb_desc.c $(BT)/hci_rx.c $(BT)/evstream.c $(BT)/smp_crypto.c \
+	$(BT)/hci_usb.c $(BT)/usb_desc.c $(BT)/hci_rx.c $(BT)/smp_crypto.c \
 	$(BT)/crc32.c $(BT)/util.c $(BT)/log.c
 
 SRC := $(S)/gc_main.c $(S)/gc_ini.c $(S)/gc_profile.c $(S)/gc_config.c \
@@ -76,29 +76,20 @@ STUB_SRC := $(S)/gc_ds4_source.c $(S)/gc_ds4_game_stub.c \
 STUB_OBJ := $(STUB_SRC:.c=.o)
 
 .PHONY: all clean deploy release test print-target app-service test-app-service print-app-service
-.PHONY: console-test-audio-capture
+.PHONY: console-test-audio-capture legacy
 
-# The default builds only the reviewed normal-API companion. The legacy full
-# service remains archived in this tree and is not an app-native candidate.
-APP_SERVICE_BUILD_ROOT ?= $(abspath ../.build/openprospero/service)
-GC_APP_SERVICE_PORT ?= 39073
-app-service:
-	$(PYTHON) $(TOOLS)/build-openprospero.py service --openprospero "$(OPENPROSPERO_ROOT)" \
-		--output "$(abspath $(APP_SERVICE_BUILD_ROOT)/..)" --service-port "$(GC_APP_SERVICE_PORT)"
+all:
+	bash ../build_elf.sh
 
-test-app-service:
-	GC_APP_SERVICE_BUILD_ROOT="$(APP_SERVICE_BUILD_ROOT)" GC_APP_SERVICE_PORT="$(GC_APP_SERVICE_PORT)" \
-		bash $(TOOLS)/build-app-service.sh host
+test:
+	bash ../run_host_tests.sh
 
-print-app-service:
-	@printf '%s\n' '$(APP_SERVICE_BUILD_ROOT)/ghostcontrol-app-service.elf'
+clean:
+	rm -f "$(TARGET)" ../ELF-SHA256.txt
 
-
-all: app-service
-
-.PHONY: legacy
-legacy: $(TARGET)
+app-service test-app-service print-app-service deploy release console-test-audio-capture legacy:
+	@printf '%s\n' '$@ is unavailable in the GH5 bundle. See COMPILE-PS5-FIRST.md.' >&2; exit 2
 
 print-target:
-	@printf '%s\n' '$(TARGET)'
+	@printf '%s\n' "$(TARGET)"
 

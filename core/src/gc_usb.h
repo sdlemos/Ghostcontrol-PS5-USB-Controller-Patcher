@@ -127,7 +127,7 @@ static inline GcUsbIoClass gc_usb_io_classify(int errno_value, int endpoint_stat
                                               int short_invalid)
 {
     if (errno_value == ENODEV || errno_value == ENXIO || errno_value == EBADF ||
-        errno_value == ENOENT)
+        errno_value == ENOENT || errno_value == ENOTTY)
         return GC_USB_IO_FATAL;
     if (endpoint_status == GC_USB_ERR_NO_PIPE ||
         endpoint_status == GC_USB_ERR_NOT_CONFIGURED)
@@ -167,6 +167,9 @@ int gc_usb_inspect(const char *path, GcUsbDevice *device);
 int gc_usb_inspect_matching(const char *path, GcUsbInterfaceKind required_kind,
                             int interface_number, GcUsbDevice *device);
 size_t gc_usb_devices(GcUsbDevice *devices, size_t capacity);
+/* PR #32 review follow-up: discard cached descriptors when a feed is retired. */
+void gc_usb_forget_path(const char *path); /* backward-compatible GH5 alias */
+void gc_usb_hid_layout_forget(const char *path); /* PR32 beb1d93 */
 /* Best-effort HID SET_IDLE. duration_4ms=2 requests an 8 ms periodic report;
  * devices that only report changes may ignore or stall this request. */
 int gc_usb_hid_set_idle(int fd, uint8_t interface_number,

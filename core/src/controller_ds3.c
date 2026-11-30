@@ -56,7 +56,6 @@ static const ds3_vidpid_t DS3_EXTRA_PAIRS[] = {
     { 0x0738, 0x3481 },  /* Mad Catz FightStick TE 2+ PS3 */
     { 0x0738, 0x8180 },  /* Mad Catz Alpha PS4 mode (no touchpad on device) */
     { 0x0738, 0x8838 },  /* Mad Catz FightStick Pro */
-    { 0x0810, 0x0001 },  /* PS2-via-DS3-protocol adapter */
     { 0x0810, 0x0003 },  /* PS2-via-DS3-protocol adapter */
     { 0x0925, 0x0005 },  /* Sony DS3 clone (uses Lakeview VID) */
     { 0x0925, 0x8866 },  /* WiseGroup PS2 (DS3-protocol) */

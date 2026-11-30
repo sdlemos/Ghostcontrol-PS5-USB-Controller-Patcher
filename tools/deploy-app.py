@@ -18,7 +18,7 @@ What this guarantees, and checks before touching the console:
     not become launchable until everything it needs is already there.
 
 Usage:
-    deploy-app.py --host H [--port 2120] [--bind 192.168.69.23] --dist DIR
+    deploy-app.py [--host H] [--port 2120] [--bind LAN_IP] --dist DIR
                   [--title-id PPSAnnnnn] [--user anonymous] [--password x] [--dry-run]
 """
 from __future__ import annotations
@@ -26,12 +26,13 @@ from __future__ import annotations
 import argparse
 import ftplib
 import json
+import os
 import posixpath
 import re
 import sys
 from pathlib import Path
 
-TITLE_ID_RE = re.compile(r"^PPSA\d{5}$")
+TITLE_ID_RE = re.compile(r"PPSA[0-9]{5}")
 HOMEBREW_ROOT = "/data/homebrew"
 # Published last, in this order: the Shell needs param.json to list the title
 # and eboot.bin to launch it.
@@ -57,10 +58,12 @@ def read_title_id(dist: Path) -> str:
         raise SystemExit(f"no param.json in {dist}")
     try:
         data = json.loads(param.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as error:
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
         raise SystemExit(f"param.json is not valid JSON: {error}")
+    if not isinstance(data, dict):
+        raise SystemExit("param.json must contain a JSON object")
     title_id = data.get("titleId", "")
-    if not TITLE_ID_RE.match(title_id):
+    if not isinstance(title_id, str) or not TITLE_ID_RE.fullmatch(title_id):
         raise SystemExit(f"param.json has an invalid titleId: {title_id!r}")
     concept = data.get("conceptId", "")
     content = data.get("contentId", "")
@@ -69,7 +72,7 @@ def read_title_id(dist: Path) -> str:
     if concept != title_id[4:]:
         raise SystemExit(
             f"conceptId {concept!r} does not match titleId {title_id!r}")
-    if title_id not in content:
+    if not isinstance(content, str) or title_id not in content:
         raise SystemExit(
             f"contentId {content!r} does not contain titleId {title_id!r}")
     return title_id
@@ -163,10 +166,11 @@ def upload(ftp: ftplib.FTP, remote_root: str,
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", required=True)
+    parser.add_argument("--host", default=os.getenv("PS5_HOST"),
+                        help="console address (or PS5_HOST)")
     parser.add_argument("--port", type=int, default=2120)
-    parser.add_argument("--bind", default="192.168.69.23",
-                        help="local address to bind; VPN adapters misroute otherwise")
+    parser.add_argument("--bind", default=os.getenv("PS5_BIND"),
+                        help="optional local address to bind (or PS5_BIND)")
     parser.add_argument("--dist", type=Path, required=True,
                         help="the built dist/<TITLE_ID> folder")
     parser.add_argument("--title-id", default=None,
@@ -175,10 +179,16 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--password", default="ghostcontrol")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    args.host = (args.host or "").strip()
+    if not args.host:
+        parser.error("specify --host or set PS5_HOST to the console address")
 
     dist = args.dist
     if not dist.is_dir():
         raise SystemExit(f"not a directory: {dist}")
+    eboot = dist / "eboot.bin"
+    if not eboot.is_file() or eboot.stat().st_size == 0:
+        raise SystemExit(f"expected a non-empty eboot.bin in {dist}")
 
     title_id = read_title_id(dist)
     if dist.name != title_id:
@@ -202,7 +212,7 @@ def main(argv: list[str]) -> int:
 
     ftp = ftplib.FTP()
     ftp.connect(args.host, args.port, timeout=30,
-                source_address=(args.bind, 0))
+                source_address=(args.bind, 0) if args.bind else None)
     try:
         ftp.login(args.user, args.password)
         ensure_dir(ftp, HOMEBREW_ROOT)

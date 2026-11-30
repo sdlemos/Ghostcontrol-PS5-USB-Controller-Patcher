@@ -29,6 +29,8 @@ int  vpad_init(void);
 /* Asks for a virtual pad for `slot`. It is created and identified by
  * vpad_poll() without blocking the caller; vpad_live() says when it is. */
 int  vpad_add(int slot);
+/* True when the slot cannot safely be retried in this process. */
+int  vpad_add_is_quarantined(int slot);
 void vpad_poll(long now);
 /* Removes every identified pad and lets an in-flight identification finish
  * long enough to delete the device it discovers. Safe before vpad_init. */
@@ -36,7 +38,14 @@ void vpad_shutdown(void);
 const char *vpad_release_blocker(void);
 int vpad_shutdown_checked(void);
 int  vpad_live(int slot);
+/* Safe retry only if the request failed before scePadVirtualDeviceAddDevice. */
+int  vpad_retryable(int slot);
 
+/* Optional PR34 game-vibration readback. Compiled only with explicit
+ * RUMBLE_READBACK=1; the normal GH5 builds leave this off. */
+#if defined(GC_VPAD_RUMBLE_READBACK) && GC_VPAD_RUMBLE_READBACK
+int  vpad_rumble(int slot, uint8_t *strong, uint8_t *weak);
+#endif
 void vpad_update(int slot, const pad_state *st);
 void vpad_remove(int slot);
 

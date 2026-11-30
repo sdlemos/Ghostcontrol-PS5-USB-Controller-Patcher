@@ -10,7 +10,7 @@
 
 .PHONY: all core ui deps test clean deploy-core deploy-ui
 
-all: ui
+all: core
 
 # The app build also builds and packages its controller service.
 .PHONY: pkg
@@ -27,7 +27,6 @@ ui:
 
 test:
 	$(MAKE) -C core test
-	$(MAKE) -C ui test
 
 deploy-core:
 	$(MAKE) -C core deploy

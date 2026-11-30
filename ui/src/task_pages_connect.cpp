@@ -270,7 +270,7 @@ TaskPage bluetooth_task(const Section &catalog, const ServiceSnapshot::View &vie
     page.scene = TaskScene::bluetooth;
     page.eyebrow = "Bluetooth";
     page.title = "Connect over Bluetooth";
-    page.lead = "DualSense: hold Create + PS. DualShock 4: hold SHARE + PS. Release when the light bar blinks and stay near the console.";
+    page.lead = "Choose Pair controller here. With the controller off and unplugged, hold SHARE + PS (DualShock 4) or Create + PS (DualSense) until the light bar blinks.";
     if (!service_available(page, view)) return page;
     if (json_raw_value(json_raw_value(view.status_json, "capabilities"), "bluetooth") != "true") {
         page.status = "Bluetooth unavailable";
@@ -288,7 +288,7 @@ TaskPage bluetooth_task(const Section &catalog, const ServiceSnapshot::View &vie
     }
     page.detail = text(view.bluetooth_json, "reason");
     page.facts.push_back({"Paired", reading(catalog, read, LiveSource::paired_count)});
-    page.facts.push_back({"Connected", reading(catalog, read, LiveSource::connected_count)});
+    page.facts.push_back({"Connected to Ghostcontrol", reading(catalog, read, LiveSource::connected_count)});
     unsigned long long seconds = 0;
     // Forget needs something to forget: its picker is fed by the saved device
     // list, so an empty list would offer a verb with nothing behind it and the

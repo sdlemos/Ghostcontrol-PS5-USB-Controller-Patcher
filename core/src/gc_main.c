@@ -643,6 +643,7 @@ static void *vda_klog_thread(void *unused)
     char buffer[512];
     char line[1024];
     size_t line_length = 0;
+    int line_overlong = 0;
     while (!atomic_load(&g_vda_klog_stop) && !atomic_load(&g_shutdown)) {
         int fd = open("/dev/klog", O_RDONLY);
         if (fd < 0) {
@@ -680,20 +681,29 @@ static void *vda_klog_thread(void *unused)
                 break;
             for (ssize_t index = 0; index < length; ++index) {
                 char byte = buffer[index];
-                if (byte == '\n' || line_length == sizeof(line) - 1) {
-                    line[line_length] = '\0';
-                    GcVdaKlogEvent event;
-                    if (gc_vda_klog_parse(line, &event))
-                        vda_record_event(&event);
+                if (byte == '\n') {
+                    /* V12: never synthesize LF when a long line fills the buffer.
+                     * Drop it completely to avoid a false DEVICE_ADDED identity. */
+                    if (!line_overlong) {
+                        line[line_length] = '\0';
+                        GcVdaKlogEvent event;
+                        if (gc_vda_klog_parse(line, &event))
+                            vda_record_event(&event);
+                    }
                     line_length = 0;
-                } else if (byte != '\r') {
-                    line[line_length++] = byte;
+                    line_overlong = 0;
+                } else if (byte != '\r' && !line_overlong) {
+                    if (line_length < sizeof(line) - 1)
+                        line[line_length++] = byte;
+                    else
+                        line_overlong = 1;
                 }
             }
         }
         atomic_store(&g_vda_klog_online, 0);
         close(fd);
         line_length = 0;
+        line_overlong = 0;
     }
     return NULL;
 }

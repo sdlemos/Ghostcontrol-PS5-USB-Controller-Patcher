@@ -25,8 +25,6 @@
  * fromDescriptor) reports events 0x81,
  * ACL in 0x82, ACL out 0x01. A wrong layout on a shared radio is worse than
  * no radio: refuse with a diagnostic instead. */
-#define MPS_EVENTS_DEFAULT  16          /* bounded sanity for a parsed mps only */
-
 /* Reads kept pending so this payload can see traffic on the shared node.
  * Do not detach the system driver and do not reset the device: the console's
  * own pad must keep working on the normal pad path. */
@@ -51,6 +49,7 @@ typedef struct {
     unsigned char busy[N_XFER];
     int n_event, n_acl;             /* reads actually opened */
     int dead;                       /* the device went away */
+    int receive_failure_logged;
     hci_rx rx;
 
     /* The HCI function in use and its endpoints. */
@@ -64,7 +63,6 @@ typedef struct {
     int out2_open;
     int acl_out_second;             /* ACL starts on the descriptor's second bulk OUT */
     int out_done_logged;
-    int ev_read_len;                /* one packet of the events endpoint */
     int n_functions;                /* how many the chip has, for the log */
     int from_descriptor;            /* endpoints read from the descriptor */
 
@@ -114,7 +112,7 @@ static int xfer_start(usb_ctx *c, int index, int length)
     if (ioctl(c->fd, USB_FS_START, &st) != 0) {
         log_line("usb: start transfer %d: errno %d", index, errno);
         if (errno == ENXIO || errno == ENODEV || errno == EIO || errno == EBADF) c->dead = 1;
-        if (index < X_ACL_OUT) hci_rx_fail(&c->rx);
+        if (index < X_ACL_OUT) hci_rx_fail(&c->rx, "could not start USB read transfer");
         return 0;
     }
     c->busy[index] = 1;
@@ -128,15 +126,18 @@ static int split_read(usb_ctx *c, int index)
     int n = (int)c->lenp[index][0];
     int kind = index < N_EVENT_RD ? HCI_PACKET_EVENT : HCI_PACKET_ACL;
     int valid = c->ep[index].aFrames <= 1 && n >= 0 &&
-        n <= (index < N_EVENT_RD ? c->ev_read_len : ACL_BUF) &&
+        n <= (index < N_EVENT_RD ? HCI_EVENT_MAX : ACL_BUF) &&
         (c->ep[index].aFrames == 1 || n == 0);
     unsigned before = (unsigned)c->rx.count;
-    int result = hci_rx_read(&c->rx, kind, c->buf[index], n, now_ms(),
+    int result = hci_rx_read(&c->rx, kind, c->buf[index], n,
                               c->ep[index].status == 0, valid);
     if (result >= 0) {
         unsigned added = (unsigned)c->rx.count - before;
         if (kind == HCI_PACKET_EVENT) c->events_seen += added;
         else c->acl_seen += added;
+    } else {
+        log_line("usb: receive failure on transfer %d: status=%u frames=%u bytes=%d",
+                 index, (unsigned)c->ep[index].status, (unsigned)c->ep[index].aFrames, n);
     }
     return result;
 }
@@ -148,14 +149,18 @@ static int reap(usb_ctx *c)
 
     for (;;) {
         memset(&done, 0, sizeof done);
-        if (hci_rx_check(&c->rx, now_ms()) < 0) return -1;
+        if (hci_rx_check(&c->rx) < 0) return -1;
         if (ioctl(c->fd, USB_FS_COMPLETE, &done) != 0) {
             /* USB_FS_COMPLETE documents EBUSY when no completion is pending. */
-            if (errno != EBUSY) return hci_rx_fail(&c->rx);
+            if (errno != EBUSY) {
+                log_line("usb: USB_FS_COMPLETE failed: errno %d", errno);
+                return hci_rx_fail(&c->rx, "USB completion ioctl failed");
+            }
             break;
         }
         any = 1;
-        if (done.ep_index >= N_XFER || !c->busy[done.ep_index]) return hci_rx_fail(&c->rx);
+        if (done.ep_index >= N_XFER || !c->busy[done.ep_index])
+            return hci_rx_fail(&c->rx, "unexpected USB completion index");
         c->busy[done.ep_index] = 0;
         if (done.ep_index == X_ACL_OUT || done.ep_index == X_ACL_OUT2) {
             if (c->ep[done.ep_index].status) {
@@ -183,7 +188,7 @@ static int reap(usb_ctx *c)
         }
         if (done.ep_index >= (unsigned)c->n_event &&
             (done.ep_index < N_EVENT_RD || done.ep_index >= N_EVENT_RD + c->n_acl))
-            return hci_rx_fail(&c->rx);
+            return hci_rx_fail(&c->rx, "USB read completed on an unopened transfer");
         if (split_read(c, done.ep_index) < 0) return -1;
         if (c->reads_done == 0) {
             int n = (int)c->lenp[done.ep_index][0];
@@ -207,7 +212,7 @@ static void keep_reads_pending(usb_ctx *c)
     int i;
 
     for (i = 0; i < c->n_event; i++)
-        if (!c->busy[i]) xfer_start(c, i, c->ev_read_len);
+        if (!c->busy[i]) xfer_start(c, i, HCI_EVENT_MAX);
     for (i = 0; i < c->n_acl; i++)
         if (!c->busy[N_EVENT_RD + i]) xfer_start(c, N_EVENT_RD + i, ACL_BUF);
 }
@@ -220,7 +225,7 @@ static int op_cmd(void *ctx, unsigned opcode, const void *params, int plen)
     struct usb_ctl_request req;
     unsigned char pkt[3 + 255];
 
-    if (c->dead || hci_rx_check(&c->rx, now_ms()) < 0 || plen < 0 || plen > 255) return 0;
+    if (c->dead || hci_rx_check(&c->rx) < 0 || plen < 0 || plen > 255) return 0;
     put16(pkt, opcode);
     pkt[2] = (unsigned char)plen;
     if (plen) memcpy(pkt + 3, params, (size_t)plen);
@@ -251,7 +256,7 @@ static int op_acl_send(void *ctx, const unsigned char *pkt, int len)
     const unsigned limit = c->stall_limit_ms ? c->stall_limit_ms : 500u;
     long deadline = now_ms() + (long)limit;
 
-    if (c->dead || hci_rx_check(&c->rx, now_ms()) < 0 || len < 4 || len > ACL_BUF) return 0;
+    if (c->dead || hci_rx_check(&c->rx) < 0 || len < 4 || len > ACL_BUF) return 0;
     while (c->busy[c->out_idx]) {
         if (reap(c) < 0) return 0;
         if (!c->busy[c->out_idx]) break;
@@ -276,10 +281,19 @@ static int op_acl_send(void *ctx, const unsigned char *pkt, int len)
         }
         usleep(500);
     }
-    if (c->dead || hci_rx_check(&c->rx, now_ms()) < 0) return 0;
+    if (c->dead || hci_rx_check(&c->rx) < 0) return 0;
     c->out_start_ms = now_ms();
     memcpy(c->buf[c->out_idx], pkt, (size_t)len);
     return xfer_start(c, c->out_idx, len);
+}
+
+static int report_receive_failure(usb_ctx *c)
+{
+    if (!c->receive_failure_logged && c->rx.failure) {
+        log_line("usb: HCI receive stopped: %s", c->rx.failure);
+        c->receive_failure_logged = 1;
+    }
+    return -1;
 }
 
 static int op_pump(void *ctx, int timeout_ms)
@@ -290,10 +304,11 @@ static int op_pump(void *ctx, int timeout_ms)
     for (;;) {
         int any;
 
-        if (c->dead || hci_rx_check(&c->rx, now_ms()) < 0) return -1;
+        if (c->dead || hci_rx_check(&c->rx) < 0)
+            return report_receive_failure(c);
         keep_reads_pending(c);
         any = reap(c);
-        if (c->dead || any < 0 || c->rx.failed) return -1;
+        if (c->dead || any < 0 || c->rx.failed) return report_receive_failure(c);
         if (c->rx.count) return 1;
         if (any) continue;
         if (now_ms() >= deadline) return 0;
@@ -304,8 +319,9 @@ static int op_pump(void *ctx, int timeout_ms)
 static int op_next_packet(void *ctx, int *kind, unsigned char *out, int max)
 {
     usb_ctx *c = ctx;
-    if (c->dead || hci_rx_check(&c->rx, now_ms()) < 0) return -1;
-    return hci_rx_next(&c->rx, kind, out, max);
+    if (c->dead || hci_rx_check(&c->rx) < 0) return report_receive_failure(c);
+    const int count = hci_rx_next(&c->rx, kind, out, max);
+    return count < 0 ? report_receive_failure(c) : count;
 }
 
 static const char *op_release_blocker(void *ctx)
@@ -321,7 +337,10 @@ static int op_close_checked(void *ctx)
     if (c->fd < 0) return 0;
     if (c->fs_initialized) {
         memset(&un, 0, sizeof un);
-        if (ioctl(c->fd, USB_FS_UNINIT, &un) != 0) return -1;
+        if (ioctl(c->fd, USB_FS_UNINIT, &un) != 0) {
+            log_line("usb: USB_FS_UNINIT failed: errno %d", errno);
+            return -1;
+        }
         c->fs_initialized = 0;
     }
     /* close failure has unspecified descriptor ownership: never retry a
@@ -493,7 +512,6 @@ static int choose_endpoints(usb_ctx *c)
         c->ep_acl_out = f[0].ep_acl_out;
         for (i = 0; i < f[0].n_other; i++)
             if (!(f[0].other[i] & 0x80)) { c->ep_acl_out2 = f[0].other[i]; break; }
-        c->ev_read_len = f[0].mps_events >= 8 && f[0].mps_events <= 64 ? f[0].mps_events : MPS_EVENTS_DEFAULT;
         c->from_descriptor = 1;
         return 1;
     }
@@ -632,8 +650,10 @@ int hci_usb_open(hci_t *out)
     }
     /* The spare OUT is opened only if it is there; its absence is no failure. */
     if (c->ep_acl_out2) c->out2_open = xfer_open(c, X_ACL_OUT2, c->ep_acl_out2, ACL_BUF);
+    /* The endpoint's packet size limits one USB transaction. A single USB
+     * transfer may use several transactions to carry the complete HCI event. */
     for (c->n_event = 0; c->n_event < N_EVENT_RD; c->n_event++)
-        if (!xfer_open(c, c->n_event, c->ep_events, c->ev_read_len)) break;
+        if (!xfer_open(c, c->n_event, c->ep_events, HCI_EVENT_MAX)) break;
     for (c->n_acl = 0; c->n_acl < N_ACL_RD; c->n_acl++)
         if (!xfer_open(c, N_EVENT_RD + c->n_acl, c->ep_acl_in, ACL_BUF)) break;
     if (!c->n_event || !c->n_acl) {
@@ -641,8 +661,8 @@ int hci_usb_open(hci_t *out)
         return 0;
     }
 
-    log_line("usb: controller open beside the system: %d event reads, %d ACL reads",
-             c->n_event, c->n_acl);
+    log_line("usb: controller open beside the system: %d event reads (%d bytes per transfer), %d ACL reads",
+             c->n_event, HCI_EVENT_MAX, c->n_acl);
     out->ops = &k_usb_ops;
     out->ctx = c;
     return 1;

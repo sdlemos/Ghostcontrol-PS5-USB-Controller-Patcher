@@ -7,22 +7,20 @@ service is not running it shows "Service not reachable" and waits.
 
 Two things this script gets right that a plain `nc` does not:
 
-  * It binds its socket to the PC's LAN address (192.168.69.23, the Ethernet
-    interface). With ProtonVPN / Tailscale / other tunnel adapters installed,
-    an unbound socket's packets to the console subnet get misrouted and the
-    connection is refused or dropped in confusing ways. If your LAN address
-    differs, pass --bind.
+  * It can bind its socket to a local LAN address when you provide --bind or
+    PS5_BIND. This is useful when a tunnel adapter changes the default route.
   * It reports a clean error when the loader is not listening, because that
     is the common case after a console reboot: start the console's ELF loader
     (elfldr / your loader, TCP 9021) first, then rerun.
 
 Usage:
     deploy-core.py --file core/out/<ver>/ghostcontrol-core-<ver>.elf
-                   [--host 192.168.69.8] [--port 9021] [--bind 192.168.69.23]
+                   [--host CONSOLE] [--port 9021] [--bind LAN_IP]
 """
 from __future__ import annotations
 
 import argparse
+import os
 import socket
 import sys
 from pathlib import Path
@@ -30,16 +28,22 @@ from pathlib import Path
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", default="192.168.69.8")
+    parser.add_argument("--host", default=os.getenv("PS5_HOST"),
+                        help="console address (or PS5_HOST)")
     parser.add_argument("--port", type=int, default=9021)
-    parser.add_argument("--bind", default="192.168.69.23",
-                        help="local LAN address to bind (VPN misroute fix)")
+    parser.add_argument("--bind", default=os.getenv("PS5_BIND"),
+                        help="optional local address to bind (or PS5_BIND)")
     parser.add_argument("--file", required=True, type=Path)
     args = parser.parse_args(argv)
+    args.host = (args.host or "").strip()
+    if not args.host:
+        parser.error("specify --host or set PS5_HOST to the console address")
 
     if not args.file.is_file():
         raise SystemExit(f"not a file: {args.file}")
     payload = args.file.read_bytes()
+    if not payload:
+        raise SystemExit(f"empty ELF: {args.file}")
 
     sock = socket.socket()
     sock.settimeout(20)

@@ -84,7 +84,7 @@ enum {
 #define OUR_MTU             185
 
 #define T_LE_CONNECT     8000   /* LE Create Connection to Connection Complete */
-#define T_SMP_STEP       4000   
+#define T_SMP_STEP       4000
 #define T_ENC            4000   /* encryption with a stored key */
 #define T_KEYS           3000   /* the pad's keys after encryption */
 #define T_ATT_RESEND     1500
@@ -175,12 +175,11 @@ void le_setup(host_t *h)
     /* Active scanning (names come in scan responses), 60 ms every 60 ms. */
     static const uint8_t scan[7] = { 0x01, 0x60, 0x00, 0x60, 0x00, 0x00, 0x00 };
 
+    h->le_ok = 0;
     if (!hci_sync(h, OP_LE_SET_EVENT_MASK, mask, 8)) {
         log_line("le: the controller does not do LE");
-        h->le_ok = 0;
         return;
     }
-    h->le_ok = 1;
     if (hci_sync(h, OP_LE_READ_BUFFER_SIZE, NULL, 0) && h->cc_len >= 9 &&
         h->cc[8] && le16(h->cc + 6)) {
         h->le_separate = 1;
@@ -188,7 +187,13 @@ void le_setup(host_t *h)
         h->lep.credits = h->lep.max = h->cc[8];
         log_line("le: %d LE buffers of %u bytes", h->lep.max, h->le_mtu);
     }
-    hci_sync(h, OP_LE_SET_SCAN_PARAMS, scan, 7);
+    /* On the shared radio, continuing after a rejected configuration could
+     * start a scan with parameters left by another owner. Classic remains available. */
+    if (!hci_sync(h, OP_LE_SET_SCAN_PARAMS, scan, 7)) {
+        log_line("le: scan configuration failed; leaving LE scanning off for this session");
+        return;
+    }
+    h->le_ok = 1;
     /* Answered by an LE event; without it, pairing falls back to legacy. */
     send_cmd(h, OP_LE_READ_LOCAL_P256, NULL, 0);
     /* Read local PHY capabilities, then prefer 1M PHY for low latency. */
@@ -487,6 +492,7 @@ void le_on_meta(host_t *h, const unsigned char *ev, int len)
 {
     link_t *l;
 
+    if (!h->le_ok || len < 1) return;
     if (h->closing && ev[0] != 0x01 && ev[0] != 0x0A) return;
     switch (ev[0]) {
     case 0x01:  /* Connection Complete */
@@ -803,10 +809,12 @@ static void bond_save(host_t *h, link_t *l)
         d->vid = l->vid;
         d->pid = l->pid;
     }
-    db_save(h);
+    const int saved = db_save(h);
     e->bonded = 1;
     e->smp = SMP_DONE;
-    log_line("le pad %s: paired (%s), keys stored", addr_str(l->addr), e->sc ? "Secure Connections" : "legacy");
+    log_line("le pad %s: paired (%s), %s", addr_str(l->addr),
+             e->sc ? "Secure Connections" : "legacy",
+             saved ? "keys stored" : "keys only in memory; reconnect after restart requires pairing");
 }
 
 static void smp_start(host_t *h, link_t *l)
@@ -1241,7 +1249,8 @@ static void on_att_response(host_t *h, link_t *l, const uint8_t *d, int n)
             if ((r = link_db(h, l)) != NULL) {
                 r->vid = l->vid;
                 r->pid = l->pid;
-                db_save(h);
+                if (!db_save(h))
+                    log_line("le pad %s: vendor/product metadata was not persisted", addr_str(l->addr));
             }
         }
         l->ids_known = 1;
@@ -1413,12 +1422,25 @@ static void on_att(host_t *h, link_t *l, const uint8_t *d, int n)
     on_att_request(h, l, d, n);
 }
 
+/* LE signaling codes, Core Vol 3 Part A section 4 (Table 4.2). */
+#define LE_SIG_COMMAND_REJECT    0x01
+#define LE_SIG_DISCONN_RSP       0x07
+#define LE_SIG_CONN_PARAM_RSP    0x13
+#define LE_SIG_LE_CREDIT_REQ     0x14   /* LE Credit Based Connection Request */
+#define LE_SIG_LE_CREDIT_RSP     0x15
+#define LE_SIG_FLOW_CREDIT_IND   0x16   /* Flow Control Credit Indication */
+#define LE_SIG_ECRED_REQ         0x17   /* (Enhanced) Credit Based Connection Request */
+#define LE_SIG_ECRED_RSP         0x18
+#define LE_SIG_ECRED_RECONF_REQ  0x19
+#define LE_SIG_ECRED_RECONF_RSP  0x1A
+
 static void on_le_signaling(host_t *h, link_t *l, const uint8_t *d, int n)
 {
-    uint8_t r[16];
+    uint8_t r[32];
 
-    if (n < 4) return;
-    if (d[0] == 0x12 && n >= 12) {              /* connection parameter update request */
+    /* The LE signaling channel carries one command per frame. */
+    if (n < 4 || le16(d + 2) != (unsigned)(n - 4)) return;
+    if (d[0] == 0x12 && n == 12) {              /* connection parameter update request */
         uint8_t p[14];
         r[0] = 0x13;
         r[1] = d[1];
@@ -1430,22 +1452,49 @@ static void on_le_signaling(host_t *h, link_t *l, const uint8_t *d, int n)
         put16(p + 10, 0);
         put16(p + 12, 0);
         send_cmd(h, OP_LE_CONN_UPDATE, p, 14);
-    } else if (d[0] == 0x16 && n >= 10) {       /* LE Credit Based Connection Request */
-        /* Reject: we do not use credit-based channels (fixed CID_LE_SIG/ATT/SMP only). */
-        r[0] = 0x17;
+    } else if (d[0] == LE_SIG_LE_CREDIT_REQ && n == 14) {
+        /* We use only the fixed channels (signaling, ATT, SMP), so refuse
+         * every credit-based channel: LE_PSM not supported. */
+        r[0] = LE_SIG_LE_CREDIT_RSP;
         r[1] = d[1];
-        put16(r + 2, 4);
-        put16(r + 4, 0x0000);                   /* no credits */
-        put16(r + 6, 0x0000);                   /* MPS */
-        put16(r + 8, 0x0000);                   /* MTU */
-        put16(r + 10, 0x0000);                  /* CID */
-        put16(r + 12, 0x0001);                  /* result: not supported */
+        put16(r + 2, 10);
+        put16(r + 4, 0x0000);                   /* destination CID */
+        put16(r + 6, 0x0000);                   /* MTU */
+        put16(r + 8, 0x0000);                   /* MPS */
+        put16(r + 10, 0x0000);                  /* initial credits */
+        put16(r + 12, 0x0002);                  /* result: LE_PSM not supported */
         l2_send(h, l, CID_LE_SIG, r, 14);
-        log_line("le pad %s: credit-based connection rejected (not supported)", addr_str(l->addr));
-    } else if (d[0] == 0x18 && n >= 4) {        /* LE Flow Control Credit Ind */
-        /* Peer is adding credits to a channel we do not use; ignore. */
-    } else if (!(d[0] & 1) && d[0] != 0x12) {   /* other requests: rejected */
-        r[0] = 0x01;
+        log_line("le pad %s: credit-based connection refused (not supported)", addr_str(l->addr));
+    } else if (d[0] == LE_SIG_ECRED_REQ && n >= 14 && n <= 22 && !(n % 2)) {
+        /* SPSM, MTU, MPS, credits, then 1..5 source CIDs. The response
+         * carries one (zero) destination CID per requested channel. */
+        const int cids = (n - 12) / 2;
+        r[0] = LE_SIG_ECRED_RSP;
+        r[1] = d[1];
+        put16(r + 2, (uint16_t)(8 + 2 * cids));
+        put16(r + 4, 0x0000);                   /* MTU */
+        put16(r + 6, 0x0000);                   /* MPS */
+        put16(r + 8, 0x0000);                   /* initial credits */
+        put16(r + 10, 0x0002);                  /* result: SPSM not supported */
+        for (int i = 0; i < cids; i++)
+            put16(r + 12 + 2 * i, 0x0000);
+        l2_send(h, l, CID_LE_SIG, r, 12 + 2 * cids);
+        log_line("le pad %s: enhanced credit-based connection refused (not supported)",
+                 addr_str(l->addr));
+    } else if (d[0] == LE_SIG_ECRED_RECONF_REQ && n >= 10 && !(n % 2)) {
+        r[0] = LE_SIG_ECRED_RECONF_RSP;
+        r[1] = d[1];
+        put16(r + 2, 2);
+        put16(r + 4, 0x0003);                   /* result: a destination CID is invalid */
+        l2_send(h, l, CID_LE_SIG, r, 6);
+    } else if (d[0] == LE_SIG_COMMAND_REJECT || d[0] == LE_SIG_DISCONN_RSP ||
+               d[0] == LE_SIG_CONN_PARAM_RSP || d[0] == LE_SIG_LE_CREDIT_RSP ||
+               d[0] == LE_SIG_FLOW_CREDIT_IND || d[0] == LE_SIG_ECRED_RSP ||
+               d[0] == LE_SIG_ECRED_RECONF_RSP) {
+        /* Responses and indications for requests we never send, or credits
+         * for channels we never open: nothing to answer. */
+    } else if (d[0] != 0x12) {                  /* any other command: rejected */
+        r[0] = LE_SIG_COMMAND_REJECT;
         r[1] = d[1];
         put16(r + 2, 2);
         put16(r + 4, 0);                        /* command not understood */

@@ -5,20 +5,37 @@ PS5_HOST ?= ps5
 PS5_PORT ?= 9021
 .DEFAULT_GOAL := all
 
-ifdef PS5_PAYLOAD_SDK
-    include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
-else
-    $(error PS5_PAYLOAD_SDK is undefined)
+ifneq ($(MAKECMDGOALS),host-routing-test)
+    ifdef PS5_PAYLOAD_SDK
+        include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
+    else
+        $(error PS5_PAYLOAD_SDK is undefined)
+    endif
 endif
 
 VARIANT ?= resident
-ifeq ($(filter $(VARIANT),resident diagnostic resident-no-capture),)
-    $(error VARIANT must be resident, resident-no-capture, or diagnostic)
+# Bluetooth rumble read-back is opt-in and not console-validated.
+RUMBLE_READBACK ?= 0
+override VARIANT := $(strip $(VARIANT))
+override RUMBLE_READBACK := $(strip $(RUMBLE_READBACK))
+allowed_option = $(and $(filter 1,$(words $(1))),$(filter $(2),$(1)))
+VALID_VARIANTS := resident resident-no-capture diagnostic gh5-diagnostic gh5-precision gh5-raw gh5-neutral gh5-mapped
+ifeq ($(call allowed_option,$(RUMBLE_READBACK),0 1),)
+    $(error RUMBLE_READBACK must be 0 or 1)
+endif
+ifeq ($(call allowed_option,$(VARIANT),$(VALID_VARIANTS)),)
+    $(error VARIANT must be one of: $(VALID_VARIANTS))
 endif
 ifeq ($(VARIANT),diagnostic)
 ELF := GhosttoothAPI-diagnostic.elf
 else ifeq ($(VARIANT),resident-no-capture)
 ELF := GhosttoothAPI-resident-no-capture.elf
+else ifeq ($(VARIANT),gh5-diagnostic)
+ELF := GhosttoothAPI-GH5-diagnostic.elf
+else ifeq ($(VARIANT),gh5-precision)
+ELF := GhosttoothAPI-GH5-precision.elf
+else ifneq ($(filter $(VARIANT),gh5-raw gh5-neutral gh5-mapped),)
+ELF := GhosttoothAPI-$(VARIANT).elf
 else
 ELF := GhosttoothAPI.elf
 endif
@@ -53,7 +70,6 @@ SOURCES := \
 	$(SRC)/bt/hci_usb.c \
 	$(SRC)/bt/hci_rx.c \
 	$(SRC)/bt/usb_desc.c \
-	$(SRC)/bt/evstream.c \
 	$(SRC)/bt/smp_crypto.c \
 	$(SRC)/bt/crc32.c \
 	$(SRC)/bt/util.c \
@@ -62,6 +78,8 @@ SOURCES := \
 	$(SRC)/controller_ds4.c \
 	$(SRC)/controller_mamba.c \
 	$(SRC)/controller_nintendo.c \
+	$(SRC)/controller_xbox.c \
+	$(SRC)/controller_ds3.c \
 	$(SRC)/usb_helpers.c \
 	$(SRC)/bt/ps5_vpad.c \
 	$(SRC)/gc_service_audio.c \
@@ -91,13 +109,40 @@ endif
 ifeq ($(VARIANT),resident-no-capture)
 VARIANT_CFLAGS := -DGC_APP_SERVICE_NO_AUDIO_CAPTURE=1
 endif
+ifeq ($(VARIANT),gh5-diagnostic)
+VARIANT_CFLAGS := -DGC_GH5_USB_DIAGNOSTIC=1 -DGC_GH5_DIAGNOSTIC_LOG_LIMIT=256
+endif
+ifneq ($(filter $(VARIANT),gh5-precision gh5-mapped),)
+VARIANT_CFLAGS += -DGC_GH5_VDA_ZERO_RESERVED=1 -DGC_GH5_TCP_ONLY=1 -DGC_GH5_TCP_PREFLIGHT_MS=750
+endif
+ifeq ($(VARIANT),gh5-precision)
+VARIANT_CFLAGS += -DGC_GH5_USB_DIAGNOSTIC=1 -DGC_GH5_PRECISION_DIAGNOSTIC=1
+endif
+
+# Public PR #29 variants are independent of the private GH5 marker modes.
+ifeq ($(VARIANT),gh5-raw)
+VARIANT_CFLAGS += -DGC_GH5_MODE=1
+endif
+ifeq ($(VARIANT),gh5-neutral)
+VARIANT_CFLAGS += -DGC_GH5_MODE=2
+endif
+ifeq ($(VARIANT),gh5-mapped)
+VARIANT_CFLAGS += -DGC_GH5_MODE=3
+endif
+# R6 trace is strictly diagnostic; does not alter state machine, bind, retry or USB.
+ifneq ($(filter $(VARIANT),gh5-diagnostic gh5-precision gh5-mapped),)
+VARIANT_CFLAGS += -DGC_VPAD_TEST_TRACE=1 -DGC_GH5_KLOG_R8=1 -DGC_GH5_TEST_TAG=\"GH5-PROBE-V19.6-20261128\" -DGC_GH5_PROBE_PATH_TRACE=1
+endif
+
+GC_BUILD_REVISION := $(shell git -C $(ROOT) describe --always --dirty 2>/dev/null || echo GH5-V19.6-source-bundle)
+VARIANT_CFLAGS += -DGC_BUILD_REVISION=\"$(GC_BUILD_REVISION)\" -DGC_BUILD_VARIANT=\"$(VARIANT)\"
 
 # CA path must be set before CFLAGS so .incbin embeds the real bundle.
 GC_CA_BUNDLE ?= $(PORTS)/etc/ca-bundle.crt
 
 CFLAGS := -std=c11 -D_DEFAULT_SOURCE= -Wall -Wextra -Wshadow -Werror -O2 -fPIC \
 	-fno-stack-protector -ffunction-sections -fdata-sections \
-	-D__PROSPERO__ $(VARIANT_CFLAGS) -DGC_APP_SERVICE_PORT=$(PORT) -DGC_IPC_BIND_LAN=1 \
+	-D__PROSPERO__ $(VARIANT_CFLAGS) -DGC_VPAD_RUMBLE_READBACK=$(RUMBLE_READBACK) -DGC_APP_SERVICE_PORT=$(PORT) -DGC_IPC_BIND_LAN=1 \
 	-I$(SRC) -I$(SRC)/bt -I$(PORTS)/include \
 	-DGC_CA_BUNDLE_PATH=\"$(GC_CA_BUNDLE)\"
 
@@ -106,13 +151,20 @@ LDFLAGS := -Wl,--gc-sections,--build-id=sha1 -L$(PS5_PAYLOAD_SDK)/target/lib -L$
 	-lScePad -lSceUserService -lSceNotification -lkernel -lkernel_sys -ldl \
 	-lcurl -lssl -lcrypto -lpsl -lzstd -lminizip -lz -ljson-c -lpthread -lm
 
-# Resident routing has a separate host-only gate. Never confuse it with
-# `test` below, which is a live console deployment, not a host test.
+# Host regression tests. The `test` target below deploys to the console.
 .PHONY: host-routing-test
 host-routing-test:
-	bash ../tools/test-service-routing.sh
+	bash ../run_host_tests.sh
 
 all: $(ELF)
+
+.PHONY: klog-check
+klog-check: GhostControl-Klog-Check.elf
+
+GhostControl-Klog-Check.elf: ../tools/diagnostics/klog-check.c $(SRC)/gc_notify.c $(SRC)/gc_notify.h Makefile
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -I$(SRC) \
+		../tools/diagnostics/klog-check.c $(SRC)/gc_notify.c \
+		-Wl,--gc-sections,--build-id=sha1 -lSceNotification -lkernel_sys -o $@
 
 $(ELF): $(SOURCES) $(wildcard $(SRC)/*.h $(SRC)/bt/*.h $(SRC)/audio/*.h) Makefile
 	@mkdir -p $(dir $@)

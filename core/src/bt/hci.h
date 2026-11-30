@@ -8,6 +8,7 @@
 #define PH_HCI_H
 
 #define HCI_PKT_MAX 1100
+#define HCI_EVENT_MAX (2 + 255)   /* Event header and maximum parameter length. */
 enum hci_packet_kind { HCI_PACKET_EVENT = 1, HCI_PACKET_ACL = 2 };
 
 /* What a transport has observed about itself, for diagnostics. Every field

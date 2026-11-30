@@ -55,6 +55,11 @@ typedef struct {
     ScePadData cached_pad;
     uint8_t cached_pad_valid;
     uint8_t guide_down;
+    /* PR #32 review follow-up: the startup handshake can receive the first
+     * change-only INPUT packet. Queue it for the normal feed decoder. */
+    uint8_t pending_input[64];
+    uint32_t pending_input_length;
+    uint8_t pending_input_valid;
 #ifndef XBOX_PARSER_TEST
     /* USB_FS may finish cancellation after the handshake call returns. Keep
      * all buffers and frame-length storage alive for the USB thread lifetime. */
@@ -90,6 +95,10 @@ void xbox_parse_and_cache_input(const uint8_t *buf, ScePadData *out_pad,
 /* Parse the separate Guide command payload. Returns 1 for a valid packet. */
 int xbox_parse_guide(const uint8_t *buf, uint32_t len,
                      ScePadData *out_pad, XboxControllerState *state);
+/* Handoff the first INPUT report that ended the handshake, at most once.
+ * Local storage uses pending_input from the audited 2026-11-14 base. */
+uint32_t xbox_take_initial_report(XboxControllerState *state,
+                                  uint8_t *report, uint32_t capacity);
 int xbox_requires_powera_rumble_init(uint16_t vid, uint16_t pid);
 
 #ifndef XBOX_PARSER_TEST

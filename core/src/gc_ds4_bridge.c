@@ -56,9 +56,48 @@ static void publish_status(GcWirelessState *value, const char *message)
     gc_state_set_wireless(service_state, value);
 }
 
+static void stop_source_rumble(void)
+{
+    for (unsigned route = 0; route < source.source_count; ++route)
+        (void)gc_ds4_source_set_vibration(&source, route, 0, 0);
+}
+
+static void forward_game_rumble(void)
+{
+    /* #29 / 7279f6d: retry failed deliveries on the same sequence (including
+     * zero vibration) after 100 ms. Do not mark failed delivery as consumed. */
+    static uint64_t retry_after[GC_DS4_MAX_ROUTES];
+    if (game.state != GC_DS4_GAME_LIVE) return;
+    const uint64_t now = now_ns();
+    for (unsigned route = 0; route < game.route_count; ++route) {
+        if (now < retry_after[route]) continue;
+        uint32_t sequence = 0;
+        uint8_t large = 0, small = 0;
+        if (gc_ds4_game_rumble(&game, route, &sequence, &large, &small) ||
+            sequence == game.rumble_sequences[route]) continue;
+        const unsigned source_slot = game.routes[route].source_slot;
+        if (gc_ds4_source_set_vibration(&source, source_slot, large, small) != 0) {
+            ghostpad_status_log("[GC DS4] rumble relay failed route=%u source=%u seq=%u\n",
+                                route, source_slot, sequence);
+            retry_after[route] = now + UINT64_C(100000000);
+            continue;
+        }
+        retry_after[route] = 0;
+        /* Only delivered values get acknowledged. This includes motor-stop. */
+        game.rumble_sequences[route] = sequence;
+    }
+}
+
+static int remove_game_bridge(void)
+{
+    /* A game can leave the last vibration value latched on a real source pad. */
+    stop_source_rumble();
+    return gc_ds4_game_remove(&game);
+}
+
 static int stop_targets(void)
 {
-    int game_result = gc_ds4_game_remove(&game);
+    int game_result = remove_game_bridge();
     int source_result = gc_ds4_source_stop(&source);
     return game_result || source_result ? -1 : 0;
 }
@@ -70,7 +109,7 @@ static int update_sources(const GcDs4SourceSnapshot *snapshot)
         changed = memcmp(&source.sources[i], &snapshot->frames[i].source,
                           sizeof(source.sources[i])) != 0;
     if (changed) {
-        if (gc_ds4_game_remove(&game)) return -1;
+        if (remove_game_bridge()) return -1;
         source.source_count = snapshot->source_count;
         memset(source.sources, 0, sizeof(source.sources));
         for (unsigned i = 0; i < source.source_count; ++i)
@@ -96,7 +135,7 @@ static void *bridge_worker(void *unused)
     intptr_t info_flag = -1, system_flag = -1;
     if (sceKernelOpenEventFlag(&info_flag, "SceSystemStateMgrInfo")) info_flag = -1;
     if (sceKernelOpenEventFlag(&system_flag, "SceSystemStateMgrStatus")) system_flag = -1;
-    const char *message = "Waiting for a wireless DS4";
+    const char *message = "Waiting for a RemotePlay-session DS4 source";
     while (!atomic_load(&stopping)) {
         uint64_t tick = now_ns();
         if (!suspended && tick > last_tick + UINT64_C(1000000000)) {
@@ -112,6 +151,7 @@ static void *bridge_worker(void *unused)
             int sleeping = suspend_pending(info_flag, system_flag);
             if (sleeping && !suspended) {
                 (void)gc_ds4_game_quiesce(&game);
+                stop_source_rumble();
                 (void)gc_ds4_source_request_stop(&source);
                 suspended = 1; source_live = 0;
                 message = "Suspended";
@@ -123,7 +163,10 @@ static void *bridge_worker(void *unused)
             }
             if (config_store)
                 (void)gc_config_snapshot(config_store, &runtime, &config_generation);
+            const int had_live_game = game.state == GC_DS4_GAME_LIVE;
             gc_ds4_game_observe_exit(&game);
+            if (had_live_game && game.state != GC_DS4_GAME_LIVE)
+                stop_source_rumble();
             if (source_live && gc_ds4_source_heartbeat(&source)) {
                 (void)stop_targets(); source_live = 0;
                 message = "Wireless reader heartbeat failed; recovering";
@@ -156,13 +199,13 @@ static void *bridge_worker(void *unused)
                     memcpy(reader_users, users, sizeof(users));
                     profile_generation = UINT64_MAX;
                     last_sequence = 0; last_frame = now_ns();
-                } else message = "Waiting for a wireless DS4 in RemotePlay";
+                } else message = "Waiting for a RemotePlay-session DS4 source";
                 /* Discovery can take time; do not mistake our own call for suspend. */
                 last_tick = now_ns();
             }
             if (source_live && source.source_count && game.state != GC_DS4_GAME_LIVE) {
                 if (game.state == GC_DS4_GAME_RETAINED_QUARANTINED)
-                    (void)gc_ds4_game_remove(&game);
+                    (void)remove_game_bridge();
                 if (!gc_ds4_game_install(&game, &source)) message = "Bridge installed; waiting for game input";
                 else message = game.state == GC_DS4_GAME_RETAINED_QUARANTINED
                     ? "Game cleanup pending; restart the game" : "Waiting for a compatible game and exact pad route";
@@ -189,9 +232,12 @@ static void *bridge_worker(void *unused)
                         gc_profile_apply(&profiles[slot], &snapshot.frames[slot].data);
                     if (game.state == GC_DS4_GAME_LIVE) {
                         if (gc_ds4_game_publish(&game, &snapshot)) {
-                            (void)gc_ds4_game_remove(&game);
+                            (void)remove_game_bridge();
                             message = "Game bridge publication failed; retrying";
-                        } else ++health.publications;
+                        } else {
+                            ++health.publications;
+                            forward_game_rumble();
+                        }
                     }
                 }
             } else if (now_ns() > last_frame + UINT64_C(250000000)) {
@@ -208,12 +254,12 @@ static void *bridge_worker(void *unused)
             health.game_pid = game.pid;
             GcDs4GameStatus target;
             if (game.state == GC_DS4_GAME_LIVE && gc_ds4_game_validate(&game, &source)) {
-                (void)gc_ds4_game_remove(&game);
+                (void)remove_game_bridge();
                 message = "Game pad ownership changed; refreshing routes";
             }
             if (game.state == GC_DS4_GAME_LIVE && !gc_ds4_game_status(&game, &target)) {
                 uint64_t calls = 0;
-                for (unsigned kind = 0; kind < GC_DS4_LIBPAD_SYMBOLS; ++kind) calls += target.calls[kind];
+                for (unsigned kind = 0; kind < GC_DS4_GAME_LIBPAD_SYMBOLS; ++kind) calls += target.calls[kind];
                 if (calls > health.gateway_calls) message = "Wireless DS4 input active";
                 health.gateway_calls = calls;
                 health.lease_expirations = target.lease_expirations;

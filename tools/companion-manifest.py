@@ -65,6 +65,7 @@ def regular(path):
 
 ARTIFACT = "GhosttoothAPI.elf"
 MANIFEST = "GhosttoothAPI.manifest.json"
+RESERVED_NOTICE_NAMES = {ARTIFACT.casefold(), MANIFEST.casefold()}
 ASSET_DIR = ("assets", "ghostcontrol")
 COMPANION_SOURCES = ("core/src", "GhosttoothAPI")
 EM_X86_64 = 62
@@ -162,7 +163,12 @@ def check_pair(elf: bytes, manifest_text: str, notice_present, release: bool,
     if manifest.get("sha256") != digest:
         raise GateError("SHA-256 differs from the manifest")
     notices = manifest.get("notices")
-    if not isinstance(notices, list) or not all(plain_name(n) for n in notices) or len(notices) != len(set(notices)):
+    if not isinstance(notices, list) or not all(plain_name(n) for n in notices):
+        raise GateError("notices must be unique plain file names")
+    notice_keys = {name.casefold() for name in notices}
+    if RESERVED_NOTICE_NAMES.intersection(notice_keys):
+        raise GateError("manifest contains a reserved notice name")
+    if len(notices) != len(notice_keys):
         raise GateError("notices must be unique plain file names")
     missing = [n for n in notices if not notice_present(n)]
     if missing:
@@ -181,21 +187,39 @@ def check_pair(elf: bytes, manifest_text: str, notice_present, release: bool,
 
 def cmd_generate(args) -> None:
     elf_path = pathlib.Path(args.elf)
+    if not regular(elf_path):
+        raise GateError(f"ELF source is not a regular file: {elf_path}")
     data = elf_path.read_bytes()
     elf_check(data)
-    notices = []
+    out = elf_path.parent / MANIFEST
+    if out.name.casefold() == elf_path.name.casefold():
+        raise GateError("ELF path collides with the manifest name")
+    if (out.exists() or out.is_symlink()) and not regular(out):
+        raise GateError(f"manifest destination is not a regular file: {out}")
+    reserved_names = RESERVED_NOTICE_NAMES | {elf_path.name.casefold()}
+    notices = {}
     for notice in args.notice or []:
         path = pathlib.Path(notice)
+        name = path.name.casefold()
+        if not plain_name(path.name):
+            raise GateError(f"invalid notice name: {path.name!r}")
+        if name in reserved_names:
+            raise GateError(f"reserved notice name: {path.name!r}")
+        if name in notices:
+            raise GateError(f"duplicate notice name: {path.name!r}")
         if not path.is_file():
             raise GateError(f"notice file not found: {notice}")
         target = elf_path.parent / path.name
-        if target.resolve() != path.resolve():
-            target.write_bytes(path.read_bytes())
-        notices.append(path.name)
+        if (target.exists() or target.is_symlink()) and not regular(target):
+            raise GateError(f"notice destination is not a regular file: {target}")
+        notices[name] = (path, target)
     root = pathlib.Path(args.source_root)
     revision, dirty = provenance(root)
-    manifest = build_manifest(data, companion_version(root), revision, dirty, sorted(set(notices)))
-    out = elf_path.parent / MANIFEST
+    manifest = build_manifest(data, companion_version(root), revision, dirty,
+                              sorted(path.name for path, _ in notices.values()))
+    for path, target in notices.values():
+        if target.resolve() != path.resolve():
+            target.write_bytes(path.read_bytes())
     out.write_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
     print(f"==> [manifest] {out} {manifest['bytes']} bytes sha256 {manifest['sha256']} "
           f"version {manifest['version']} revision {revision}{' (dirty)' if dirty else ''}")

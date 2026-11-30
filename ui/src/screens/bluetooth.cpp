@@ -27,7 +27,7 @@ Section build_screen_bluetooth()
                  .state=RowState::action, .command="BLUETOOTH_STOP"},
                 {.label="Paired", .value="-", .note="",
                  .state=RowState::live, .live=LiveSource::paired_count, .read_only=true},
-                {.label="Connected", .value="-", .note="",
+                {.label="Connected to Ghostcontrol", .value="-", .note="",
                  .state=RowState::live, .live=LiveSource::connected_count, .read_only=true},
             }};
 }
