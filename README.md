@@ -1,3 +1,11 @@
+<!-- unleashedapi -->
+<p align="center">
+  <a href="https://unleashedapi.com/?utm_source=github&utm_medium=readme&utm_campaign=stonedmodder&utm_content=Ghostcontrol-PS5-USB-Controller-Patcher">
+    <img src="https://raw.githubusercontent.com/StonedModder/unleashedapi/main/assets/banner-slim.png" alt="UnleashedAPI — uncensored OpenAI-compatible AI API. Free to start." width="100%">
+  </a><br>
+  <a href="https://unleashedapi.com/?utm_source=github&utm_medium=readme&utm_campaign=stonedmodder&utm_content=Ghostcontrol-PS5-USB-Controller-Patcher"><strong>UnleashedAPI</strong></a> — uncensored OpenAI-compatible models. Free to start, no prompt logging.
+</p>
+
 # Ghostcontrol
 
 > **Fork sdlemos — V19.6.** Corrige a guitarra GH5 e o adaptador PS2 Twin USB, inclui o mapa do Wii Remote com e sem Nunchuk e incorpora correções de DS3, DS4 e Bluetooth. [Alterações desde a V2.2.5 beta](docs/V19.6-ALTERACOES.md) · [Guia de uso](docs/V19.6-LEIA-PRIMEIRO.md).
