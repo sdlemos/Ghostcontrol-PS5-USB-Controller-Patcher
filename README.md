@@ -8,7 +8,27 @@
 
 # Ghostcontrol
 
-> **Fork sdlemos — V19.6.** Corrige a guitarra GH5 e o adaptador PS2 Twin USB, inclui o mapa do Wii Remote com e sem Nunchuk e incorpora correções de DS3, DS4 e Bluetooth. [Alterações desde a V2.2.5 beta](docs/V19.6-ALTERACOES.md) · [Guia de uso](docs/V19.6-LEIA-PRIMEIRO.md).
+## Toolbox 2.2.6
+
+A Toolbox 2.2.6 do fork `sdlemos` integra as correções da V19.6 sobre a base oficial 2.2.5-beta. O aplicativo mantém o título `PPSA62838`.
+
+- [Aplicativo completo para PS5](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/releases/download/v2.2.6/Ghostcontrol-Toolbox-2.2.6-PPSA62838.zip) — extraia a pasta `PPSA62838` para o diretório de aplicativos homebrew do console. O ZIP inclui o serviço usado pela Toolbox.
+- [GhosttoothAPI.elf avulso](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/releases/download/v2.2.6/GhosttoothAPI.elf) — use no carregador de ELF se preferir iniciar o serviço separadamente.
+- [Lançamento 2.2.6 e hashes SHA-256](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/releases/tag/v2.2.6)
+
+### Principais correções
+
+| Área | O que mudou |
+| --- | --- |
+| Guitar Hero 5 | O receptor USB `12BA:0100` tem mapa próprio para trastes, strum e whammy. A identificação do controle virtual confirma o evento `DEVICE_ADDED` e a primeira entrada aceita. |
+| DS3, DS4 e USB | O fallback do DS3 usa o descritor HID para escolher o mapa. O assistente aceita relatórios maiores. A detecção USB e o ciclo de conexão foram corrigidos. |
+| Bluetooth | Recuperação da sessão do rádio, validação do tamanho das transferências HCI e ajustes de busca Classic e LE. A Toolbox orienta o pareamento e conta os slots virtuais. |
+| Wii Remote e Nunchuk | O `057E:0306` alterna entre mapa deitado sem acessório e mapa vertical com Nunchuk. A extensão fornece o analógico esquerdo, C → L1 e Z → L2. A retirada libera esses comandos. |
+| PS2 USB | O Twin USB `0810:0001` usa a porta 1 pelo perfil HID. O teste no PS5 confirmou entrada no controle virtual e cerca de 115 segundos em `READY`. |
+
+O mapa Wii desta versão cobre botões e eixos. A validação física da Toolbox 2.2.6 e do mapa Wii no emulador ainda está pendente. Use a release do fork para instalar esta build. O atualizador embutido consulta as publicações do projeto original.
+
+[Histórico desde a 2.2.5-beta](docs/V19.6-ALTERACOES.md) · [Inventário de fontes](docs/V19.6-INVENTARIO.md) · [Mapas completos de PS2 e Wii](docs/V19.6-PS2-WII-NUNCHUK.md)
 
 <p align="center">
   <img src="media/brand/icon0.png" alt="App icon" width="140" />
@@ -18,6 +38,7 @@
 
 | | |
 |---|---|
+| Versão deste fork | **2.2.6** — [Release](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/releases/tag/v2.2.6) |
 | Upstream reference | **2.2.5-beta** — native Toolbox title (PPSA62838 lineage) |
 | Layout | `core/` service · `ui/` homebrew app · `GhosttoothAPI/` companion ELF |
 | Private dev tree | [`ghostcontrol-toolbox-2.0`](https://github.com/StonedModder/ghostcontrol-toolbox-2.0) (this repo is the clean product mirror) |
