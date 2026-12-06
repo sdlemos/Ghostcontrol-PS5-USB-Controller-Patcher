@@ -55,6 +55,8 @@ typedef struct {
     long inquiry_at;
     long inquiry_cancel_at;
     long inquiry_backoff;
+    int inquiry_status_pending;
+    int inquiry_unconfirmed;        /* ownership survives an unacknowledged cancel */
 } host_storage;
 
 static void cancel_inquiry(host_t *h);
@@ -1429,10 +1431,18 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
     if (h->closing && ev[0] != 0x01 && ev[0] != 0x03 && ev[0] != 0x04 &&
         ev[0] != 0x05 && ev[0] != 0x0E && ev[0] != 0x0F && ev[0] != 0x3E) return;
     switch (ev[0]) {
-    case 0x01:  /* Inquiry Complete */
-        log_line("inquiry: finished (status %#04x)", len > 2 ? ev[2] : 0xFF);
-        h->inquiring = 0;
+    case 0x01: {  /* Inquiry Complete */
+        if (len < 3) break;
+        host_storage *bs = (host_storage *)h;
+        log_line("inquiry: finished (status %#04x)", ev[2]);
+        /* A late completion from the old inquiry must not retire the
+         * replacement while its Command Status is still outstanding. */
+        if (!bs->inquiry_unconfirmed || !bs->inquiry_status_pending)
+            h->inquiring = 0;
+        bs->inquiry_unconfirmed = 0;
+        bs->inquiry_cancel_at = 0;
         break;
+    }
 
     case 0x02:  /* Inquiry Result: addr, scan mode, 2 reserved, class, clock */
         for (i = 0; i < ev[2] && 3 + (i + 1) * 14 <= len; i++) {
@@ -1556,9 +1566,14 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         if (le16(ev + 3) == OP_INQUIRY_CANCEL) {
             host_storage *bs = (host_storage *)h;
             /* A successful completion is authoritative only for a live cancel. */
-            if ((bs->inquiry_cancel_at || h->closing) && ev[5] == 0) {
-                h->inquiring = 0;
-                bs->inquiry_cancel_at = 0;
+            if (bs->inquiry_cancel_at || h->closing) {
+                log_line("inquiry: cancel answered status %#04x", ev[5]);
+                if (ev[5] == 0) {
+                    h->inquiring = 0;
+                    bs->inquiry_status_pending = 0;
+                    bs->inquiry_unconfirmed = 0;
+                    bs->inquiry_cancel_at = 0;
+                }
             }
         }
         if (!h->closing) le_on_cmd_complete(h, le16(ev + 3), ev + 5, len - 5);
@@ -1567,15 +1582,20 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
     case 0x0F:  /* Command Status: status, credits, opcode */
         if (len >= 6 && le16(ev + 4) == OP_INQUIRY) {
             log_line("inquiry: controller answered status %#04x", ev[2]);
-            if (ev[2] == 0) ((host_storage *)h)->inquiry_backoff = 0;
-            if (ev[2] != 0) {
-                host_storage *bs = (host_storage *)h;
-                /* Refused: the radio is busy (the system's driver has it).
-                 * Nothing is re-sent before the wait doubles. */
-                h->inquiring = 0;
-                bs->inquiry_backoff = bs->inquiry_backoff ? bs->inquiry_backoff * 2 : T_INQUIRY_RETRY;
-                if (bs->inquiry_backoff > T_INQUIRY_RETRY_MAX) bs->inquiry_backoff = T_INQUIRY_RETRY_MAX;
-                bs->inquiry_at = now_ms() + bs->inquiry_backoff;
+            host_storage *bs = (host_storage *)h;
+            if (bs->inquiry_status_pending) {
+                bs->inquiry_status_pending = 0;
+                if (ev[2] == 0) {
+                    bs->inquiry_backoff = 0;
+                    bs->inquiry_unconfirmed = 0;
+                } else {
+                    /* A refused replacement leaves ownership of the previous
+                     * unconfirmed inquiry unresolved. */
+                    h->inquiring = 0;
+                    bs->inquiry_backoff = bs->inquiry_backoff ? bs->inquiry_backoff * 2 : T_INQUIRY_RETRY;
+                    if (bs->inquiry_backoff > T_INQUIRY_RETRY_MAX) bs->inquiry_backoff = T_INQUIRY_RETRY_MAX;
+                    bs->inquiry_at = now_ms() + bs->inquiry_backoff;
+                }
             }
         }
         /* A refused Inquiry Cancel, including status 0x0C, is not proof of
@@ -1856,6 +1876,7 @@ static void start_inquiry(host_t *h)
         host_storage *bs = (host_storage *)h;
 
         h->inquiring = 1;
+        bs->inquiry_status_pending = 1;
         bs->t_inquiry = now_ms();
         bs->inquiry_cancel_at = 0;
         bs->inquiry_at = 0;
@@ -1945,17 +1966,21 @@ void host_poll(host_t *h, int timeout_ms)
                     !h->links[i].le)
                     linking = 1;
         }
-        /* An inquiry that outlived any inquiry: its completion was lost on
-         * the shared radio. Ask for the end; a refused cancel says it already
-         * ended, and the flag is cleared either way by the answer. */
+        const int can_search = now < h->pair_until && !linking &&
+                               !bs->repage_at && !bs->defer_at;
         if (h->inquiring && now - bs->t_inquiry > T_INQUIRY_WATCHDOG) {
-            bs->t_inquiry = now;        /* asked again at most once per interval */
-            log_line("inquiry: no completion after %d s, ending it", T_INQUIRY_WATCHDOG / 1000);
-            cancel_inquiry(h);
+            if (!bs->inquiry_unconfirmed || !bs->inquiry_cancel_at) {
+                bs->inquiry_unconfirmed = 1;
+                log_line("inquiry: no completion after %d s, ending it", T_INQUIRY_WATCHDOG / 1000);
+                cancel_inquiry(h);
+            } else if (can_search && now >= bs->inquiry_cancel_at && now >= bs->inquiry_at) {
+                /* The controller can accept a fresh inquiry or reject it as
+                 * busy. Neither the watchdog nor a refusal releases ownership. */
+                log_line("inquiry: cancel unconfirmed; retrying discovery");
+                start_inquiry(h);
+            }
         }
-        /* Keep searching through the pairing window, one pad at a time. */
-        if (now < h->pair_until && !h->inquiring && !linking && !bs->repage_at &&
-            !bs->defer_at && now >= bs->inquiry_at)
+        if (can_search && !h->inquiring && now >= bs->inquiry_at)
             start_inquiry(h);
     }
     if (now >= h->pair_until && h->inquiring) {
@@ -2238,7 +2263,8 @@ const char *host_release_blocker(host_t *h)
 {
     const char *why = transport_release_blocker(h);
     if (why || !h || !h->closing) return why;
-    if (h->inquiring) return "bt_inquiry_shutdown_pending";
+    if (h->inquiring || ((host_storage *)h)->inquiry_unconfirmed)
+        return "bt_inquiry_shutdown_pending";
     if (h->le_scan_owned) return "bt_le_scan_shutdown_pending";
     for (int i = 0; i < HOST_MAX_PADS; ++i)
         if (h->links[i].used) return "bt_link_shutdown_pending";
@@ -2250,7 +2276,8 @@ int host_close_checked(host_t *h)
     h->closing = 1;
     h->pair_until = 0;
     if (transport_release_blocker(h)) return -1;
-    if (h->inquiring && !hci_sync(h, OP_INQUIRY_CANCEL, NULL, 0)) return -1;
+    if ((h->inquiring || ((host_storage *)h)->inquiry_unconfirmed) &&
+        !hci_sync(h, OP_INQUIRY_CANCEL, NULL, 0)) return -1;
     for (int i = 0; i < HOST_MAX_PADS; ++i)
         if (h->links[i].used) link_disconnect(h, &h->links[i], "closing");
     long deadline = now_ms() + 2000;

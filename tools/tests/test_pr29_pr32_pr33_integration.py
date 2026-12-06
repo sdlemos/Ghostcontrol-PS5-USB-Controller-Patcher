@@ -65,6 +65,6 @@ class TestPR33PersistenceAndInquiry(unittest.TestCase):
         self.assertIn("#define T_INQUIRY_RETRY     500",header)
         self.assertIn("#define T_INQUIRY_RETRY_MAX 8000",header)
         self.assertIn("bs->inquiry_backoff = bs->inquiry_backoff ? bs->inquiry_backoff * 2 : T_INQUIRY_RETRY",host)
-        self.assertIn("if (ev[2] == 0) ((host_storage *)h)->inquiry_backoff = 0;",host)
+        self.assertRegex(host, r"if \(ev\[2\] == 0\) \{\s*bs->inquiry_backoff = 0;")
 
 if __name__ == "__main__": unittest.main(verbosity=2)
