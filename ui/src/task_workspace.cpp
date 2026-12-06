@@ -154,6 +154,8 @@ void ToolboxUi::rebuild_task(const ServiceSnapshot::View &view) {
     const auto current = fresh_view(view);
     task_ = build_task_page(section_index_, section(), current,
         [this,&current](const Row &r){ return row_reading(r,current); });
+    if (task_.scene == TaskScene::updates)
+        update_screen_.decorate(task_, current);
     if (task_.scene == TaskScene::audio && !now_playing_.empty())
         task_.facts.insert(task_.facts.begin(), {"Now playing", now_playing_});
     if (section_index_ == 5) {

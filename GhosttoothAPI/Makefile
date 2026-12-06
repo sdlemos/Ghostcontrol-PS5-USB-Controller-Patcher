@@ -56,6 +56,7 @@ SOURCES := \
 	$(SRC)/gc_log_tail.c \
 	$(SRC)/gc_service_output.c \
 	$(SRC)/gc_service_features.c \
+	$(SRC)/gc_connection_notices.c \
 	$(SRC)/gc_console_id.c \
 	$(SRC)/gc_setup.c \
 	$(SRC)/gc_hid.c \

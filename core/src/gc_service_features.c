@@ -6,11 +6,13 @@
  * Update commands are not handled here.
  */
 #include "gc_service_features.h"
+#include "gc_connection_notices.h"
 #include "gc_service_session_private.h"
 #include "gc_bluetooth.h"
 #include "gc_service_inject.h"
 #include "gc_service_output.h"
 #include "bt/log.h"
+#include "bt/ps5_vpad.h"
 #include "gc_config.h"
 #include "gc_controller_commands.h"
 #include "gc_console_id.h"
@@ -19,6 +21,7 @@
 #include "gc_rawmap.h"
 #include "gc_setup.h"
 #include "gc_setup_preview.h"
+#include "gc_setup_trace.h"
 #include <json-c/json.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -56,8 +59,60 @@ static _Atomic int revocation_pending, revocation_fault;
 static uint64_t draft_epoch;
 static int draft_instance;
 static char draft_controller_id[GC_PROFILE_ID_MAX], draft_profile_id[GC_PROFILE_ID_MAX];
+/* Owned by feat_mu, on the same setup draft as the physical sample. */
+static GcSetupTrace setup_trace;
+static int setup_trace_target;
+
+static void setup_trace_finish(const char *reason)
+{
+    if (!setup_trace.generation) return;
+    log_line("setup trace STOP run=%llu reason=%s",
+             (unsigned long long)setup_trace.started_ms, reason);
+    vpad_trace_select(-1, 0);
+    gc_setup_trace_stop(&setup_trace);
+}
+
+static void setup_trace_record(uint64_t now, const ScePadData *input,
+                               const uint8_t *raw, size_t raw_length)
+{
+    const uint64_t generation = input ? feat_setup_source.connection_generation : 0;
+    const GcSetupTraceState state = gc_setup_trace_state(&setup_trace, generation, now);
+    if (state == GC_TRACE_INACTIVE) return;
+    if (state != GC_TRACE_RECORDING) {
+        setup_trace_finish(state == GC_TRACE_COMPLETE ? "time_limit" : "source_lost");
+        return;
+    }
+    const unsigned long long run = (unsigned long long)setup_trace.started_ms;
+    const unsigned long long t = (unsigned long long)(now - setup_trace.started_ms);
+    if (setup_trace_target != feat_setup.target) {
+        setup_trace_target = feat_setup.target;
+        const char *action = setup_trace_target < 0 ? "IDLE" : gc_setup_target_name(setup_trace_target);
+        log_line("setup trace MARK run=%llu t_ms=%llu action=%s", run, t, action);
+    }
+    if (!gc_setup_trace_sample(&setup_trace, now)) return;
+
+    char bytes[GC_SETUP_TRACE_RAW_MAX * 2 + 1];
+    const size_t recorded = gc_setup_trace_hex(raw, raw_length, bytes);
+    const VpadTraceInput output = vpad_trace_input(feat_setup_source.slot, generation);
+    char virtual_data[144] = "not_observed";
+    if (output.valid && output.sent_ms <= now && now - output.sent_ms <= 250) {
+        snprintf(virtual_data, sizeof virtual_data,
+                 "buttons:%08x,axes:%u/%u/%u/%u/%u/%u,insert_rc:%08x,age_ms:%llu",
+                 (unsigned)output.buttons, output.axes[0], output.axes[1], output.axes[2],
+                 output.axes[3], output.axes[4], output.axes[5], (unsigned)output.result,
+                 (unsigned long long)(now - output.sent_ms));
+    }
+    log_line("setup trace SAMPLE run=%llu t_ms=%llu raw_len=%zu raw_saved=%zu raw=%s "
+             "decoded_buttons=%08x decoded_axes=%u/%u/%u/%u/%u/%u virtual=%s",
+             run, t, raw_length, recorded, recorded ? bytes : "-",
+             (unsigned)input->buttons, input->leftStick.x, input->leftStick.y,
+             input->rightStick.x, input->rightStick.y, input->analogButtons.l2,
+             input->analogButtons.r2, virtual_data);
+}
+
 static void discard_draft(void)
 {
+    setup_trace_finish("draft_closed");
     memset(&feat_setup, 0, sizeof feat_setup); feat_setup.target = -1;
     memset(&feat_setup_source, 0, sizeof feat_setup_source);
     feat_setup_source_valid = feat_setup_input_ok = draft_instance = 0;
@@ -274,6 +329,7 @@ static int pad_fresh(uint64_t now)
         feat_setup_input_ok = setup_source_current() &&
             gc_service_inject_read_source_checked(&feat_setup_source, &input, raw, sizeof raw, &raw_length);
         if (feat_setup_input_ok) {
+            setup_trace_record(now, &input, raw, raw_length);
             /* Decoded input is the learning surface. A descriptor with no
              * standard usages decodes to an empty pad, so also offer the raw
              * report: the learner derives discrete bits from it (and uses it
@@ -319,10 +375,14 @@ static int pad_fresh(uint64_t now)
             feat_setup.raw_valid = copy != 0;
         } else {
             /* A publication retires samples, not an unchanged physical draft. */
+            setup_trace_record(now, NULL, NULL, 0);
             clear_setup_input();
         }
         draft_consumer_release();
-    } else feat_setup_input_ok = 0;
+    } else {
+        setup_trace_record(now, NULL, NULL, 0);
+        feat_setup_input_ok = 0;
+    }
     pthread_mutex_unlock(&feat_mu);
     return ok;
 }
@@ -363,6 +423,8 @@ void gc_service_features_init(struct GcConfigStore *config)
     gc_service_inject_set_bt(feat_bt);
     if (!feat_bt)
         fprintf(stderr, "features: bluetooth engine did not start\n");
+    if (gc_connection_notices_start(vpad_startup_tcp_error()) != 0)
+        log_line("native banners: notification worker did not start");
 }
 
 const char *gc_service_features_release_blocker(void)
@@ -380,6 +442,10 @@ int gc_service_features_retiring(void)
 int gc_service_features_close_checked(void)
 {
     atomic_store_explicit(&feature_retiring,1,memory_order_release);
+    if (pthread_mutex_lock(&feat_mu)) return -1;
+    setup_trace_finish("service_stop");
+    if (pthread_mutex_unlock(&feat_mu)) return -1;
+    if (gc_connection_notices_stop() != 0) return -1;
     /* Stop the callback producer before its inject/config dependencies. The
      * checked BT owner remains reachable when join or host cleanup fails. */
     if(gc_bt_stop_checked(feat_bt)) return -1;
@@ -407,6 +473,7 @@ int gc_service_features_close_checked(void)
 
 void gc_service_features_close(void)
 {
+    if (gc_connection_notices_stop() != 0) return;
     if (feat_bt) {
         gc_bt_stop(feat_bt);
         feat_bt = NULL;
@@ -433,9 +500,38 @@ void gc_service_features_tick(uint64_t now_ms)
     if(gc_service_features_retiring()) return;
     gc_service_inject_tick((long)now_ms);
     pad_fresh(now_ms);
+    gc_connection_notices_tick(now_ms);
 }
 
-void gc_service_features_slot(struct json_object *slots)
+static void connection_check_add(struct json_object *checks, const GcServiceSource *source,
+                                 const VpadConnectionCheck *check)
+{
+    char key[12];
+    snprintf(key, sizeof key, "%u", (unsigned)source->slot);
+    struct json_object *item = json_object_new_object();
+    json_object_object_add(item, "transport", json_object_new_string(source->transport));
+    json_object_object_add(item, "generation", json_object_new_uint64(source->connection_generation));
+    json_object_object_add(item, "decoded", json_object_new_boolean(source->input_available));
+    json_object_object_add(item, "klog", json_object_new_string(check->klog));
+    json_object_object_add(item, "step", json_object_new_string(check->step));
+    json_object_object_add(item, "reason", json_object_new_string(check->reason));
+    json_object_object_add(item, "code", json_object_new_int(check->code));
+    if (check->bound_user != -1)
+        json_object_object_add(item, "bound_user", json_object_new_int64((uint32_t)check->bound_user));
+    const VpadFirstFailure *failure = &check->first_failure;
+    if (failure->reason) {
+        struct json_object *first = json_object_new_object();
+        json_object_object_add(first, "step", json_object_new_string(failure->step));
+        json_object_object_add(first, "klog", json_object_new_string(failure->klog));
+        json_object_object_add(first, "reason", json_object_new_string(failure->reason));
+        json_object_object_add(first, "code", json_object_new_int(failure->code));
+        json_object_object_add(first, "elapsed_ms", json_object_new_int64(failure->elapsed_ms));
+        json_object_object_add(item, "first_failure", first);
+    }
+    json_object_object_add(checks, key, item);
+}
+
+void gc_service_features_slot(struct json_object *slots, struct json_object *checks)
 {
     struct json_object *slot = json_object_new_object();
     char vid_pid[16];
@@ -457,12 +553,37 @@ void gc_service_features_slot(struct json_object *slots)
     json_object_object_add(slot, "bound_user", json_object_new_int(-1));
     json_object_object_add(slot, "bound_user_known", json_object_new_boolean(0));
     json_object_array_add(slots, slot);
+
+    if (checks) {
+        const int tcp_error = vpad_startup_tcp_error();
+        json_object_object_add(checks, "startup_tcp", json_object_new_string(
+            tcp_error < 0 ? "untested" : tcp_error == 0 ? "connected" : "failed"));
+        if (tcp_error > 0)
+            json_object_object_add(checks, "startup_tcp_errno", json_object_new_int(tcp_error));
+    }
+    GcServiceSource sources[GC_BT_MAX_PADS];
+    const GcServiceSource *by_slot[GC_BT_MAX_PADS] = {0};
+    const size_t count = checks ? gc_service_inject_sources(sources, GC_BT_MAX_PADS) : 0;
+    for (size_t n = 0; n < count; ++n)
+        if (sources[n].slot >= 0 && sources[n].slot < GC_BT_MAX_PADS)
+            by_slot[sources[n].slot] = &sources[n];
     for (int i = 0; i < GC_BT_MAX_PADS; ++i) {
         struct json_object *virt = json_object_new_object();
         char path[16], vid_text[16];
+        const GcServiceSource *source = by_slot[i];
+        int live = 0;
+        int32_t user = -1;
         uint16_t vid = 0, pid = 0;
-        int live = gc_service_inject_live(i);
-        gc_service_inject_identity(i, &vid, &pid);
+        if (source) {
+            VpadConnectionCheck check = vpad_connection_check(i, source->connection_generation);
+            const char *blocked = source->output_error;
+            if (!*blocked || !strcmp(blocked, "backend_pending")) blocked = NULL;
+            vpad_report_current(&check, source->virtual_live, blocked);
+            connection_check_add(checks, source, &check);
+            live = source->virtual_live && !blocked;
+            if (live && source->input_available) { vid = source->vid; pid = source->pid; }
+            if (live) user = check.bound_user;
+        }
         snprintf(path, sizeof path, "vpad-%d", i);
         snprintf(vid_text, sizeof vid_text, "%04X:%04X", vid, pid);
         json_object_object_add(virt, "slot", json_object_new_int(i + 1));
@@ -474,8 +595,8 @@ void gc_service_features_slot(struct json_object *slots)
         json_object_object_add(virt, "vid_pid", json_object_new_string(live ? vid_text : ""));
         json_object_object_add(virt, "name", json_object_new_string(live ? "Virtual DualSense" : ""));
         json_object_object_add(virt, "protocol", json_object_new_string("vpad"));
-        json_object_object_add(virt, "bound_user", json_object_new_int(-1));
-        json_object_object_add(virt, "bound_user_known", json_object_new_boolean(0));
+        json_object_object_add(virt, "bound_user", json_object_new_int64(user == -1 ? -1 : (int64_t)(uint32_t)user));
+        json_object_object_add(virt, "bound_user_known", json_object_new_boolean(user != -1));
         json_object_array_add(slots, virt);
     }
 }
@@ -651,6 +772,7 @@ static int setup_status(char *out, size_t cap, int with_input)
     }
     json_object_object_add(o, "ok", json_object_new_boolean(1));
     json_object_object_add(o, "active", json_object_new_boolean(active));
+    json_object_object_add(o, "trace_active", json_object_new_boolean(setup_trace.generation != 0));
     json_object_object_add(o, "source_valid", json_object_new_boolean(active && feat_setup_source_valid));
     json_object_object_add(o, "source_connection_generation", json_object_new_uint64(
         active ? feat_setup_source.connection_generation : 0));
@@ -1248,6 +1370,34 @@ int gc_service_features_command(const char *cmd, const char *arg, char *out, siz
     if (!strcmp(cmd, "DEVICES")) return *arg ? fail("unexpected_argument", NULL, out, cap) : devices(out, cap);
     if (!strcmp(cmd, "SETUP_STATUS")) return setup_status(out, cap, 0);
     if (!strcmp(cmd, "SETUP_INPUT")) return setup_status(out, cap, 1);
+    if (!strcmp(cmd, "SETUP_TRACE_START") || !strcmp(cmd, "SETUP_TRACE_STOP")) {
+        if (*arg) return fail("unexpected_argument", NULL, out, cap);
+        pthread_mutex_lock(&feat_mu);
+        if (!strcmp(cmd, "SETUP_TRACE_START")) {
+            if (!feat_setup_input_ok || !setup_source_current()) {
+                pthread_mutex_unlock(&feat_mu);
+                return fail("source_not_ready", "Selecione um controle no Setup antes de gravar.", out, cap);
+            }
+            if (!gc_setup_trace_start(&setup_trace, feat_setup_source.connection_generation, feat_pad_ms)) {
+                pthread_mutex_unlock(&feat_mu);
+                return fail("trace_already_running", "A captura já está em andamento.", out, cap);
+            }
+            setup_trace_target = -2;
+            vpad_trace_select(feat_setup_source.slot, feat_setup_source.connection_generation);
+            log_line("setup trace START run=%llu transport=%s vid=%04x pid=%04x max_ms=%u",
+                     (unsigned long long)setup_trace.started_ms, feat_setup_source.transport,
+                     feat_setup_source.vid, feat_setup_source.pid, GC_SETUP_TRACE_MS);
+        } else {
+            setup_trace_finish("user_stop");
+        }
+        const int active = setup_trace.generation != 0;
+        pthread_mutex_unlock(&feat_mu);
+        struct json_object *trace = json_object_new_object();
+        json_object_object_add(trace, "ok", json_object_new_boolean(1));
+        json_object_object_add(trace, "applied", json_object_new_boolean(1));
+        json_object_object_add(trace, "trace_active", json_object_new_boolean(active));
+        return write_json(trace, out, cap);
+    }
     if (!strcmp(cmd, "SETUP_BEGIN_INSTANCE")) return setup_begin_instance(arg, out, cap);
     if (!strcmp(cmd, "SETUP_BEGIN")) return setup_begin(arg, out, cap);
     if (!strcmp(cmd, "SETUP_ARM")) return setup_arm(arg, out, cap);

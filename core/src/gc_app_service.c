@@ -18,6 +18,8 @@
 #define GC_APP_SERVICE_RESIDENT 1
 #include "gc_service_features.h"
 #define GC_APP_UPDATE 1
+#endif
+#if defined(GC_APP_UPDATE)
 #include "gc_update.h"
 #include "gc_install.h"
 #include "gc_product_version.h"
@@ -68,8 +70,9 @@ typedef struct GcAppService {
     uint64_t started_ms;
     char root[GC_CONFIG_PATH_MAX];
 #if defined(GC_APP_UPDATE)
-    GcUpdateInfo latest_update;
-    int latest_update_valid;
+    GcUpdateInfo update_candidates[GC_UPDATE_SOURCE_COUNT];
+    GcUpdateSource update_staged_source;
+    int update_staged, update_busy;
 #endif
 } GcAppService;
 #if defined(GC_RESIDENT_EXIT_HOST_TEST) && !defined(__PROSPERO__)
@@ -192,6 +195,7 @@ static struct json_object *app_caps(void)
      * title; the user still confirms install separately. */
     BOOL(o,"update_check",1);
     BOOL(o,"update_execution",1);
+    BOOL(o,"update_sources",1);
 #endif
     return o;
 }
@@ -275,6 +279,7 @@ static int app_status_locked(GcAppService *s,char *out,size_t cap)
     GcAppPad p; gc_app_pad_status(&s->pad,app_now(),&p);
     struct json_object *o=json_object_new_object();
     BOOL(o,"ok",1); NUM(o,"schema",1); STR(o,"version",GC_APP_SERVICE_VERSION);
+    STR(o,"product_version",GC_PRODUCT_VERSION);
     NUM(o,"pid",getpid()); NUM(o,"started_ms",s->started_ms); STR(o,"service_kind","app-native");
 #ifdef GC_APP_SERVICE_DIAGNOSTIC
     STR(o,"build_variant","diagnostic");
@@ -294,7 +299,12 @@ static int app_status_locked(GcAppService *s,char *out,size_t cap)
     NUM(o,"config_generation",gc_config_generation(s->config));
     struct json_object *slots=json_object_new_array();
 #ifdef GC_APP_SERVICE_RESIDENT
-    gc_service_features_slot(slots);
+    struct json_object *checks=NULL;
+    if (s->features_started && s->running && !gc_service_features_retiring()) {
+        checks=json_object_new_object();
+        json_object_object_add(o,"connection_checks",checks);
+    }
+    gc_service_features_slot(slots, checks);
 #endif
     json_object_object_add(o,"slots",slots); /* app pad when the payload can read it */
     json_object_object_add(o,"notifications",json_object_new_array());
@@ -510,6 +520,9 @@ static int app_resident_exit(GcAppService *s,const char *arg,char *out,size_t ca
     if(pid!=(uint64_t)getpid() || start!=s->started_ms || boot!=s->pad.boot || port!=s->port)
         return app_error("resident_identity_mismatch",NULL,out,cap);
     if(s->closing || s->exit_requested || s->exit_reply) return app_error("resident_exit_busy",NULL,out,cap);
+#if defined(GC_APP_UPDATE)
+    if(s->update_busy || gc_install_pending()) return app_error("resident_exit_busy",NULL,out,cap);
+#endif
     int n=snprintf(s->exit_line,sizeof(s->exit_line),
         "{\"ok\":true,\"accepted\":true,\"released\":true,\"lifecycle_schema\":1,"
         "\"service_kind\":\"app-native\",\"version\":\"%s\",\"pid\":%llu,\"started_ms\":%llu,"
@@ -536,189 +549,193 @@ static const char *app_installed_version(char *buffer, size_t size)
     return buffer;
 }
 
-/* Network work intentionally drops the service mutex so STATUS/pad keep moving
- * while GitHub is contacted. The update cache fields are only touched while
- * the lock is held. Download stages a verified ZIP; it never replaces the
- * live title folder. */
-static int app_update_command(GcAppService *s, const char *cmd, char *out,
-                              size_t cap)
+/* Keep one owner for the checked candidates and the single staged ZIP. The
+ * mutex is released around I/O so controller status stays available. */
+static void app_update_reset(GcAppService *s)
 {
-    char error[256] = "";
+    memset(s->update_candidates, 0, sizeof(s->update_candidates));
+    s->update_staged = 0;
+}
+
+static int app_update_check(GcAppService *s, int include, char *out, size_t cap)
+{
+    GcUpdateInfo checked[GC_UPDATE_SOURCE_COUNT] = {0};
+    char errors[GC_UPDATE_SOURCE_COUNT][256] = {{0}};
+    int results[GC_UPDATE_SOURCE_COUNT];
+    char installed[GC_INSTALL_VERSION_MAX];
+    app_update_reset(s);
+    app_installed_version(installed, sizeof(installed));
+
+    s->update_busy = 1;
+    pthread_mutex_unlock(&s->mutex);
+    for (int i = 0; i < GC_UPDATE_SOURCE_COUNT; ++i)
+        results[i] = gc_update_check_source((GcUpdateSource)i, installed,
+                                           include, &checked[i], errors[i],
+                                           sizeof(errors[i]));
+    pthread_mutex_lock(&s->mutex);
+    s->update_busy = 0;
+
+    const GcUpdateInfo *recommended = NULL;
+    int newest_is_tied = 0;
+    struct json_object *channels = json_object_new_object();
+    struct json_object *response = json_object_new_object();
+    for (int i = 0; i < GC_UPDATE_SOURCE_COUNT; ++i) {
+        const char *source = gc_update_source_name((GcUpdateSource)i);
+        struct json_object *channel = json_object_new_object();
+        const GcUpdateInfo *info = &s->update_candidates[i];
+        if (results[i] == 0)
+            s->update_candidates[i] = checked[i];
+        if (info->available) {
+            int order = 0;
+            if (!recommended ||
+                (gc_update_version_compare(info->tag, recommended->tag, &order) == 0 &&
+                 order > 0)) {
+                recommended = info;
+                newest_is_tied = 0;
+            } else if (order == 0) {
+                newest_is_tied = 1;
+            }
+        }
+        STR(channel, "tag", info->tag);
+        BOOL(channel, "available", info->available);
+        STR(channel, "state", results[i] ? "error" : (info->tag[0] ? "ok" : "empty"));
+        STR(channel, "detail", results[i] ? errors[i] : "");
+        NUM(channel, "size", info->size);
+        json_object_object_add(channels, source, channel);
+        if (results[i]) {
+            char event[96];
+            snprintf(event, sizeof(event), "UPDATE_CHECK_FAILED %s", source);
+            (void)app_log(s, event);
+        }
+    }
+    BOOL(response, "ok", 1);
+    STR(response, "installed", installed);
+    STR(response, "recommendation",
+        recommended ? gc_update_source_name(recommended->source) : "");
+    BOOL(response, "newest_is_tied", newest_is_tied);
+    BOOL(response, "include_prereleases", include);
+    json_object_object_add(response, "channels", channels);
+    return app_json(response, out, cap);
+}
+
+static int app_update_source(const char *arg, const char **tag)
+{
+    const char *separator = strchr(arg, '/');
+    if (!separator || !separator[1])
+        return -1;
+    for (int i = 0; i < GC_UPDATE_SOURCE_COUNT; ++i) {
+        const char *name = gc_update_source_name((GcUpdateSource)i);
+        size_t size = strlen(name);
+        if ((size_t)(separator - arg) == size && !memcmp(arg, name, size)) {
+            *tag = separator + 1;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int app_update_install(const GcUpdateInfo *info, unsigned *files,
+                              char *error, size_t error_size)
+{
+    const char *work = GC_UPDATE_DATA_ROOT "/updates";
+    const char *target = GC_INSTALL_ROOT "/" GC_UPDATE_APP_TITLE;
+    const char *version = info->tag;
+    if (*version == 'v' || *version == 'V')
+        ++version;
+    int rc = gc_update_verify_staged(GC_UPDATE_DATA_ROOT, info, error, error_size);
+    if (rc != 0)
+        return rc;
+    char staged_version[GC_INSTALL_VERSION_MAX] = "";
+    rc = gc_install_stage(GC_UPDATE_DATA_ROOT "/updates/Ghostcontrol-Toolbox-app.zip",
+                          GC_UPDATE_APP_TITLE, version, work, staged_version,
+                          sizeof(staged_version), files, error, error_size);
+    if (rc != 0)
+        return rc;
+    return gc_install_arm(GC_UPDATE_APP_TITLE, target, work, staged_version,
+                          error, error_size);
+}
+
+static int app_update_command(GcAppService *s, const char *cmd, const char *arg,
+                              char *out, size_t cap)
+{
+    if (s->update_busy)
+        return app_error("update_busy", "another update operation is in progress", out, cap);
     GcRuntimeConfig runtime;
     if (!s->config || gc_config_snapshot(s->config, &runtime, NULL) != 0)
         return app_error("configuration_unavailable", NULL, out, cap);
     if (!runtime.update_enabled)
         return app_error("updates_disabled", "updates are disabled", out, cap);
+    if (gc_install_pending())
+        return app_error("update_pending", "an update is waiting for this app to close", out, cap);
+    if (!strcmp(cmd, "UPDATE_CHECK"))
+        return app_update_check(s, runtime.include_prereleases, out, cap);
 
-    if (!strcmp(cmd, "UPDATE_CHECK")) {
-        GcUpdateInfo info;
-        int include = runtime.include_prereleases;
+    const int rollback = !strcmp(cmd, "UPDATE_ROLLBACK");
+    const int install = !strcmp(cmd, "UPDATE_INSTALL");
+    const GcUpdateInfo *info = NULL;
+    if (!rollback) {
+        const char *tag = NULL;
+        int source = app_update_source(arg, &tag);
+        if (source < 0)
+            return app_error("update_selection_required", "choose a repository and release first", out, cap);
+        info = &s->update_candidates[source];
+        if (!info->available || strcmp(info->tag, tag) != 0)
+            return app_error("update_selection_stale", "check for updates and choose an eligible release", out, cap);
+        if (install && (!s->update_staged || s->update_staged_source != info->source))
+            return app_error("update_download_required", "download the selected release first", out, cap);
         char installed[GC_INSTALL_VERSION_MAX];
+        int order = 0;
         app_installed_version(installed, sizeof(installed));
-        pthread_mutex_unlock(&s->mutex);
-        int rc = gc_update_check(installed, include, &info, error,
-                                 sizeof(error));
-        pthread_mutex_lock(&s->mutex);
-        if (rc != 0)
-            return app_error("update_failed", error[0] ? error : "check failed",
-                             out, cap);
-        s->latest_update = info;
-        s->latest_update_valid = 1;
-        char tag_hex[GC_UPDATE_TAG_MAX * 2 + 1];
-        if (gc_ipc_hex_encode(info.tag, strlen(info.tag), tag_hex,
-                              sizeof(tag_hex)) != 0)
-            return app_error("update_failed", "tag encode failed", out, cap);
-        struct json_object *o = json_object_new_object();
-        BOOL(o, "ok", 1);
-        BOOL(o, "available", info.available);
-        STR(o, "tag_encoding", "hex");
-        STR(o, "tag", tag_hex);
-        NUM(o, "size", info.size);
-        STR(o, "sha256", info.sha256);
-        STR(o, "asset", info.asset_name);
-        STR(o, "installed", installed);
-        BOOL(o, "include_prereleases", include);
-        return app_json(o, out, cap);
+        if (gc_update_version_compare(info->tag, installed, &order) != 0 || order <= 0) {
+            app_update_reset(s);
+            return app_error("update_selection_stale", "the installed version has changed", out, cap);
+        }
     }
 
-    if (!strcmp(cmd, "UPDATE_DOWNLOAD")) {
-        GcUpdateInfo info;
-        int valid = s->latest_update_valid;
-        info = s->latest_update;
-        if (!valid) {
-            /* Fresh check under the same unlock rules as UPDATE_CHECK. */
-            int include = runtime.include_prereleases;
-            pthread_mutex_unlock(&s->mutex);
-            char installed[GC_INSTALL_VERSION_MAX];
-            app_installed_version(installed, sizeof(installed));
-            int rc = gc_update_check(installed, include, &info, error,
-                                     sizeof(error));
-            pthread_mutex_lock(&s->mutex);
-            if (rc != 0)
-                return app_error("update_failed",
-                                 error[0] ? error : "check failed", out, cap);
-            s->latest_update = info;
-            s->latest_update_valid = 1;
-        }
-        if (!info.available) {
-            struct json_object *o = json_object_new_object();
-            BOOL(o, "ok", 1);
-            BOOL(o, "downloaded", 0);
-            STR(o, "reason", "up_to_date");
-            return app_json(o, out, cap);
-        }
-        pthread_mutex_unlock(&s->mutex);
-        int rc = gc_update_download(GC_UPDATE_DATA_ROOT, &info, error,
-                                    sizeof(error));
-        pthread_mutex_lock(&s->mutex);
-        if (rc != 0)
-            return app_error("update_failed",
-                             error[0] ? error : "download failed", out, cap);
-        char tag_hex[GC_UPDATE_TAG_MAX * 2 + 1];
-        if (gc_ipc_hex_encode(info.tag, strlen(info.tag), tag_hex,
-                              sizeof(tag_hex)) != 0)
-            return app_error("update_failed", "tag encode failed", out, cap);
-        struct json_object *o = json_object_new_object();
-        BOOL(o, "ok", 1);
-        BOOL(o, "downloaded", 1);
-        STR(o, "tag_encoding", "hex");
-        STR(o, "tag", tag_hex);
-        STR(o, "path",
-            GC_UPDATE_DATA_ROOT "/updates/Ghostcontrol-Toolbox-app.zip");
-        STR(o, "asset", info.asset_name);
-        return app_json(o, out, cap);
+    /* Every file operation invalidates previous consent, including a failed
+     * replacement or an integrity error. Only a fresh download restores it. */
+    s->update_staged = 0;
+    s->update_busy = 1;
+    pthread_mutex_unlock(&s->mutex);
+    char error[256] = "";
+    unsigned files = 0;
+    int rc;
+    if (rollback)
+        rc = gc_update_rollback(GC_UPDATE_DATA_ROOT, error, sizeof(error));
+    else if (install)
+        rc = app_update_install(info, &files, error, sizeof(error));
+    else
+        rc = gc_update_download(GC_UPDATE_DATA_ROOT, info, error, sizeof(error));
+    pthread_mutex_lock(&s->mutex);
+    s->update_busy = 0;
+    if (rc != 0) {
+        char event[96];
+        snprintf(event, sizeof(event), "%s_FAILED%s%s", cmd, info ? " " : "",
+                 info ? gc_update_source_name(info->source) : "");
+        (void)app_log(s, event);
+        return app_error("update_failed", error[0] ? error : "update operation failed",
+                         out, cap);
     }
 
-    if (!strcmp(cmd, "UPDATE_ROLLBACK")) {
-        pthread_mutex_unlock(&s->mutex);
-        int rc = gc_update_rollback(GC_UPDATE_DATA_ROOT, error, sizeof(error));
-        pthread_mutex_lock(&s->mutex);
-        if (rc != 0)
-            return app_error("update_failed",
-                             error[0] ? error : "rollback failed", out, cap);
-        struct json_object *o = json_object_new_object();
-        BOOL(o, "ok", 1);
-        BOOL(o, "rolled_back", 1);
-        return app_json(o, out, cap);
-    }
-
-    if (!strcmp(cmd, "UPDATE_INSTALL")) {
-        /* One staging area, one apply thread: a second stage would write
-         * into the folder the swap is consuming. */
-        if (gc_install_pending())
-            return app_error("update_pending",
-                             "an update is already waiting for this app to close",
-                             out, cap);
-        GcUpdateInfo info;
-        int valid = s->latest_update_valid;
-        info = s->latest_update;
-        if (!valid) {
-            int include = runtime.include_prereleases;
-            pthread_mutex_unlock(&s->mutex);
-            char installed[GC_INSTALL_VERSION_MAX];
-            app_installed_version(installed, sizeof(installed));
-            int rc = gc_update_check(installed, include, &info, error,
-                                     sizeof(error));
-            pthread_mutex_lock(&s->mutex);
-            if (rc != 0)
-                return app_error("update_failed",
-                                 error[0] ? error : "check failed", out, cap);
-            s->latest_update = info;
-            s->latest_update_valid = 1;
+    struct json_object *response = json_object_new_object();
+    BOOL(response, "ok", 1);
+    if (rollback) {
+        BOOL(response, "rolled_back", 1);
+    } else {
+        STR(response, "source", gc_update_source_name(info->source));
+        STR(response, "tag", info->tag);
+        BOOL(response, "staged", 1);
+        if (install) {
+            BOOL(response, "apply_pending", 1);
+            BOOL(response, "close_app", 1);
+            NUM(response, "files", files);
+        } else {
+            s->update_staged_source = info->source;
+            s->update_staged = 1;
+            BOOL(response, "downloaded", 1);
         }
-        if (!info.available) {
-            struct json_object *o = json_object_new_object();
-            BOOL(o, "ok", 1);
-            BOOL(o, "installed", 0);
-            STR(o, "reason", "up_to_date");
-            return app_json(o, out, cap);
-        }
-        char archive[512], work[512], target[512];
-        const char *version = info.tag[0] == 'v' || info.tag[0] == 'V'
-                                  ? info.tag + 1 : info.tag;
-        if (snprintf(archive, sizeof(archive),
-                     "%s/updates/Ghostcontrol-Toolbox-app.zip",
-                     GC_UPDATE_DATA_ROOT) >= (int)sizeof(archive) ||
-            snprintf(work, sizeof(work), "%s/updates", GC_UPDATE_DATA_ROOT) >=
-                (int)sizeof(work) ||
-            snprintf(target, sizeof(target), "%s/%s", GC_INSTALL_ROOT,
-                     GC_UPDATE_APP_TITLE) >= (int)sizeof(target))
-            return app_error("update_failed", "install path too long", out, cap);
-
-        pthread_mutex_unlock(&s->mutex);
-        int rc = 0;
-        /* Always fetch: the download is the only place the size and SHA-256
-         * of this release are checked, and a file left at this fixed path by
-         * an older check must never be installed. */
-        rc = gc_update_download(GC_UPDATE_DATA_ROOT, &info, error,
-                                sizeof(error));
-        char staged_version[GC_INSTALL_VERSION_MAX] = "";
-        unsigned files = 0;
-        if (rc == 0)
-            rc = gc_install_stage(archive, GC_UPDATE_APP_TITLE, version, work,
-                                  staged_version, sizeof(staged_version),
-                                  &files, error, sizeof(error));
-        if (rc == 0)
-            rc = gc_install_arm(GC_UPDATE_APP_TITLE, target, work,
-                                staged_version[0] ? staged_version : version,
-                                error, sizeof(error));
-        pthread_mutex_lock(&s->mutex);
-        if (rc != 0)
-            return app_error("update_failed",
-                             error[0] ? error : "install failed", out, cap);
-
-        struct json_object *o = json_object_new_object();
-        BOOL(o, "ok", 1);
-        BOOL(o, "staged", 1);
-        BOOL(o, "apply_pending", 1);
-        BOOL(o, "close_app", 1);
-        NUM(o, "files", files);
-        STR(o, "version", staged_version[0] ? staged_version : version);
-        STR(o, "target", target);
-        return app_json(o, out, cap);
     }
-
-    return app_error("unsupported_update_execution", NULL, out, cap);
+    return app_json(response, out, cap);
 }
 #endif
 
@@ -730,7 +747,7 @@ static int app_command_locked(GcAppService *s,const char *cmd,const char *arg,ch
     if(!strncmp(cmd,"AUDIO_",6)) return gc_service_audio_command(s->audio,cmd,arg,out,cap);
     for(const unsigned char *p=(const unsigned char *)arg;*p;p++)
         if(*p<32 || *p==127) return app_error("invalid_argument",NULL,out,cap);
-    const char *noarg[]={"PING","START","STOP","RESTART","RELOAD","RUNTIME_GET","DUALSENSE_FX_STATUS","DUALSENSE_RUMBLE_STOP","PROFILES","PROFILE_FILES","DEVICES","CONTROLLERS","UPDATE_CHECK","UPDATE_DOWNLOAD","UPDATE_ROLLBACK","UPDATE_INSTALL"};
+    const char *noarg[]={"PING","START","STOP","RESTART","RELOAD","RUNTIME_GET","DUALSENSE_FX_STATUS","DUALSENSE_RUMBLE_STOP","PROFILES","PROFILE_FILES","DEVICES","CONTROLLERS","UPDATE_CHECK","UPDATE_ROLLBACK"};
     for(size_t i=0;i<sizeof(noarg)/sizeof(noarg[0]);i++)
         if(!strcmp(cmd,noarg[i]) && *arg) return app_error("unexpected_argument",NULL,out,cap);
     {
@@ -748,17 +765,24 @@ static int app_command_locked(GcAppService *s,const char *cmd,const char *arg,ch
 #endif
     if(!strcmp(cmd,"EXIT")) {
         if(*arg) return app_error("unexpected_argument",NULL,out,cap);
+#if defined(GC_APP_UPDATE)
+        if(s->update_busy || gc_install_pending()) return app_error("update_busy",NULL,out,cap);
+#endif
         s->exit_requested=1;
         return snprintf(out,cap,"{\"ok\":true,\"accepted\":true,\"pending\":true,\"applied\":false,\"effect\":\"companion_exiting\"}\n")<0?-1:0;
     }
     if(!strcmp(cmd,"PING")) return snprintf(out,cap,"{\"ok\":true}\n")<0?-1:0;
     if(!strcmp(cmd,"RUNTIME_GET")) return app_runtime(s,out,cap);
     if(!strcmp(cmd,"RUNTIME_SET")) {
+#if defined(GC_APP_UPDATE)
+        int changes_updates=!strncmp(arg,"include_prereleases=",20) ||
+                            !strncmp(arg,"update_enabled=",15);
+        if(changes_updates && s->update_busy) return app_error("update_busy",NULL,out,cap);
+#endif
         int rc=gc_runtime_command_set(s->config,arg,out,cap); if(rc) return rc;
         if(app_sync(s)) return app_error("config_saved_but_sync_failed",NULL,out,cap);
 #if defined(GC_APP_UPDATE)
-        if(!strncmp(arg,"include_prereleases=",20) || !strncmp(arg,"update_enabled=",15))
-            s->latest_update_valid=0;
+        if(changes_updates) app_update_reset(s);
 #endif
         struct json_object *o=json_tokener_parse(out);
         int fx=!strncmp(arg,"dualsense_fx_",13);
@@ -785,8 +809,16 @@ static int app_command_locked(GcAppService *s,const char *cmd,const char *arg,ch
         }
 #endif
         if(!strcmp(cmd,"STOP") || !strcmp(cmd,"RESTART")) {s->running=0; gc_app_pad_stop(&s->pad);}
-        if(!strcmp(cmd,"RELOAD") && gc_config_reload(s->config,error,sizeof(error)))
-            return app_error("reload_failed",error,out,cap);
+        if(!strcmp(cmd,"RELOAD")) {
+#if defined(GC_APP_UPDATE)
+            if(s->update_busy) return app_error("update_busy",NULL,out,cap);
+#endif
+            if(gc_config_reload(s->config,error,sizeof(error)))
+                return app_error("reload_failed",error,out,cap);
+#if defined(GC_APP_UPDATE)
+            app_update_reset(s);
+#endif
+        }
         if(!strcmp(cmd,"START") || !strcmp(cmd,"RESTART")) {
 #ifdef GC_APP_SERVICE_RESIDENT
             if(gc_service_features_retiring()) return app_error("input_release_uncertain",NULL,out,cap);
@@ -812,7 +844,7 @@ static int app_command_locked(GcAppService *s,const char *cmd,const char *arg,ch
 #if defined(GC_APP_UPDATE)
     if(!strcmp(cmd,"UPDATE_CHECK") || !strcmp(cmd,"UPDATE_DOWNLOAD") ||
        !strcmp(cmd,"UPDATE_ROLLBACK") || !strcmp(cmd,"UPDATE_INSTALL"))
-        return app_update_command(s,cmd,out,cap);
+        return app_update_command(s,cmd,arg,out,cap);
 #endif
     if(!strncmp(cmd,"UPDATE_",7)) return app_error("unsupported_update_execution",NULL,out,cap);
     if(!strcmp(cmd,"CONSOLE_ID")) return app_error("unsupported_documented_console_id_api_unavailable",NULL,out,cap);

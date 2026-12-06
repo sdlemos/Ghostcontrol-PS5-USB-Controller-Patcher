@@ -21,6 +21,7 @@
 #define PH_PS5_VPAD_H
 
 #include "pad.h"
+#include "vpad_connection_report.h"
 
 /* Raises this process's credentials (checked), loads MBus and libScePad.
  * Returns 0 if any step fails; virtual pads then stay off. */
@@ -29,6 +30,23 @@ int  vpad_init(void);
 /* Asks for a virtual pad for `slot`. It is created and identified by
  * vpad_poll() without blocking the caller; vpad_live() says when it is. */
 int  vpad_add(int slot);
+
+/* Read-only connection milestones. The generation ties them to one source. */
+void vpad_connection_track(int slot, uint64_t generation);
+VpadConnectionCheck vpad_connection_check(int slot, uint64_t generation);
+/* -1 untested, 0 connected, positive errno on failure. */
+int vpad_startup_tcp_error(void);
+
+typedef struct {
+    uint32_t buttons;
+    int32_t result;
+    uint64_t sent_ms;
+    uint8_t axes[6];
+    int valid;
+} VpadTraceInput;
+
+void vpad_trace_select(int slot, uint64_t generation);
+VpadTraceInput vpad_trace_input(int slot, uint64_t generation);
 /* True when the slot cannot safely be retried in this process. */
 int  vpad_add_is_quarantined(int slot);
 void vpad_poll(long now);

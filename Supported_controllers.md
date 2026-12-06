@@ -1,5 +1,19 @@
 # Supported controllers
 
+## Ghostcontrol Toolbox
+
+The Toolbox service in `core/` includes a GIP driver for Xbox One and Xbox Series controllers over a USB data cable. It selects the GIP interface and uses its IN and OUT endpoints for initialization and input.
+
+| Controller | Transport | Evidence |
+|------------|-----------|----------|
+| Xbox One `045e:02dd` | USB GIP | Physical test reported in [upstream PR #30](https://github.com/StonedModder/Ghostcontrol-PS5-USB-Controller-Patcher/pull/30) on PS5 firmware 11.40 with an older build. The Toolbox 2.2.8 host test exercises synthetic startup and input reports for this ID. |
+| Xbox Series `045e:0b12` | USB GIP | Physical test reported in [upstream PR #32](https://github.com/StonedModder/Ghostcontrol-PS5-USB-Controller-Patcher/pull/32) on PS5 firmware 11.40. The Toolbox host test exercises startup for this ID. |
+| Bluetooth-capable Xbox controllers | Bluetooth Classic or LE, depending on model and firmware | The Xbox profile in [`core/src/bt/profiles.c`](core/src/bt/profiles.c) lists the recognized IDs, including Xbox One S and Elite Series 2. Each variant needs physical verification. |
+
+Run the simulated USB tests on Linux with `make -C core/tests/usb test`. They exercise the production GIP startup and decoder with simulated USB endpoints. For a physical report, record the controller model or USB ID, PS5 firmware, Toolbox version, and the results of testing buttons, axes, triggers, and reconnect.
+
+## Legacy Manba V2 NBJr USB patch
+
 Compatibility matrix for **Ghostcontrol — Manba V2 NBJr USB patch** (`payload/`). A device is *supported* only when Ghostcontrol can identify it, detach the USB driver, open the correct endpoints, parse input into `ScePadData`, and inject through the virtual DualSense (VDI) path.
 
 For how to add new devices, see [othercontrollersGuide.md](othercontrollersGuide.md). Build and deploy: [README.md](README.md).

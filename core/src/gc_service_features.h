@@ -27,7 +27,7 @@ void gc_service_features_tick(uint64_t now_ms);
 /* 0 handled, -1 handled as an error, 1 not this module's command. */
 int gc_service_features_command(const char *cmd, const char *arg,
                                 char *out, size_t cap);
-void gc_service_features_slot(struct json_object *slots);
+void gc_service_features_slot(struct json_object *slots, struct json_object *checks);
 /* 1 when the last pad sample included motion. */
 int gc_service_features_motion(float gyro[3], float accel[3]);
 

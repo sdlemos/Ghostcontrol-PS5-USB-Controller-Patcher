@@ -135,6 +135,8 @@ TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
         return page;
     }
     const bool active = json_raw_value(view.setup_json, "active") == "true";
+    const auto trace = json_raw_value(view.setup_json, "trace_active");
+    const bool tracing = trace == "true";
     // Review only draft data actually supplied by SETUP_STATUS. PROFILE_GET
     // is persisted state, not this draft, and must never stand in for it.
     bool mappings_reported = false;
@@ -150,6 +152,8 @@ TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
         if (profile.empty()) profile = text(view.setup_json, "profile");
         page.facts.push_back({"Selected controller", source.empty() ? "Not reported by the service" : source});
         page.facts.push_back({"Save to profile", profile.empty() ? "Not reported by the service" : profile});
+        if (tracing)
+            page.facts.push_back({"Gravação", "Em andamento · vpad.log"});
         const auto array = json_raw_value(view.setup_json, "mappings");
         mappings_reported = !array.empty();
         if (mappings_reported) {
@@ -240,6 +244,7 @@ TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
             page.detail = "Press the requested control on your controller. Skip asks the service for the next one.";
         task_button(page, catalog, "Skip", "Skip control");
         task_button(page, catalog, "Cancel", "Cancel");
+        if (tracing) task_button(page, catalog, "Parar gravação", "Parar gravação");
     } else {
         // Empty target is also the initial Begin state. It does NOT establish
         // guide completion or a successful save. Keep both choices explicit.
@@ -259,6 +264,8 @@ TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
         task_button(page, catalog, "Start", "Start guided");
         if (!preview) task_button(page, catalog, "Save", "Save mappings");
         task_button(page, catalog, "Cancel", "Cancel");
+        if (trace == "true") task_button(page, catalog, "Parar gravação", "Parar gravação");
+        if (trace == "false") task_button(page, catalog, "Gravar comandos", "Gravar comandos");
     }
     return page;
 }

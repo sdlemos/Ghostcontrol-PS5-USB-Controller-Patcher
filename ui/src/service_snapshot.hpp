@@ -24,6 +24,7 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#include "connection_diagnostics.hpp"
 #include <utility>
 
 namespace ghostcontrol
@@ -43,6 +44,7 @@ class ServiceSnapshot
     {
         Link link = Link::connecting;
         std::string status_json; // the raw STATUS reply
+        ConnectionChecks connection_checks;
         std::string detail;      // why it is down, when it is
         unsigned long long polls = 0;
 

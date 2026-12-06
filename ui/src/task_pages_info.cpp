@@ -63,6 +63,20 @@ TaskPage diagnostics_task(const Section &catalog, const ServiceSnapshot::View &v
         {"Recent log", "Read recent service messages. A reader refresh is a new request, not a continuous stream."},
         {"Bluetooth report", "Inspect radio identity, traffic, drops and failure age together. Missing measurements are not zero counts."},
     };
+    if (view.link == ServiceSnapshot::Link::up && view.connection_checks.available) {
+        const auto &checks = view.connection_checks.slots;
+        std::string summary = "Aguardando controle USB ou Bluetooth";
+        for (const auto &check : checks) {
+            summary = check.label() + " · " + check.detail();
+            if (!check.reason.empty()) {
+                page.tone = TaskTone::warning;
+                break;
+            }
+        }
+        page.facts[0] = {"Conexão do controle", summary};
+        page.facts[5] = {"Verificação na abertura", view.connection_checks.startup_message()};
+        task_button(page, catalog, "Etapas da conexão", "Etapas da conexão");
+    }
     task_button(page, catalog, "Recent log", "View log");
     task_button(page, catalog, "Bluetooth radio", "Bluetooth report");
     info_tools(page, catalog);

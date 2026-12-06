@@ -5,6 +5,7 @@ ui/vendor/
 ui/kit-reference/
 
 # Build output
+/GhosttoothAPI/GhosttoothAPI*.elf
 core/out/
 core/.build/
 core/src/**/*.o

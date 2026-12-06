@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.2.8
+
+- **Atualização.** Consulta independente ao fork e ao projeto original, com comparação por versão, resultado por canal e seleção explícita da origem. O instalador reutiliza o ZIP verificado do canal escolhido e confere o SHA-256 antes de extrair. O verificador usa o certificado de confiança embarcado, inclusive quando a pasta de dados ainda não existe.
+- **Avisos nativos e diagnóstico.** Abertura, detecção, decodificação, porta TCP 3232 e primeira entrada aceita podem aparecer em notificações do sistema. As fontes do aplicativo passam a incluir os caracteres acentuados do português.
+- **Conexão.** O diagnóstico por slot mostra a decodificação, a identificação, a atribuição ao usuário e a primeira entrada aceita. As novas tentativas Bluetooth ocorrem antes da criação do controle virtual quando a falha permite repetir a operação. O diagnóstico preserva a primeira falha da conexão.
+- **Captura.** O assistente grava até 30 segundos de entrada do controle selecionado em `vpad.log`.
+- **Correções de interface.** O painel passa a refletir a retirada da saída virtual, mesmo com o controle físico conectado, e a ação de parar a gravação fica acessível durante um passo guiado.
+- **Usuários.** A configuração opcional por slot permite selecionar um usuário conectado. O diagnóstico confirma a atribuição do controle virtual.
+- **Xbox USB.** O teste simulado cobre a inicialização GIP e a leitura de comandos do Xbox One `045e:02dd`.
+
+### Testes pendentes no PS5
+
+1. Com dois usuários conectados, teste DS4 no Jogador 1 e DualSense no Jogador 2. Repita com DualSense no Jogador 1 e DS4 no Jogador 2. Em cada combinação, confira se os comandos chegam ao jogador certo antes e depois de reconectar cada controle.
+2. Teste um slot com o usuário configurado ausente. Confira o diagnóstico, entre com esse usuário e verifique se a atribuição é confirmada e a entrada chega ao jogador correto. Confira se a primeira falha continua disponível após a recuperação.
+3. Com o DS4 Bluetooth conectado e a porta 3232 indisponível, confirme a falha inicial. Inicie o klogsrv e verifique se o slot chega a **InsertData · OK** mantendo a mesma conexão Bluetooth.
+4. Faça uma rodada de conexão, entrada e reconexão com GH5, DS3, PS2 USB, Wii Remote com e sem Nunchuk e Xbox USB.
+5. Confira os dois canais na Toolbox e faça o ciclo de baixar e instalar em um PS5 quando houver uma versão posterior disponível.
+
 ## 2.2.2 (product mirror)
 
 Clean product source mirrored from the Ghostcontrol Toolbox 2.0 development tree.

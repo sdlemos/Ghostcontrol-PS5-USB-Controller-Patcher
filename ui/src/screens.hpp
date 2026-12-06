@@ -131,6 +131,7 @@ enum class ReaderKind
     raw_input, // historical "setup raw:" lines from LOG_TAIL
     setup_raw, // selected physical source's bounded SETUP_INPUT packet cache
     bluetooth_diagnostics, // request-owned redacted measured readout
+    connection_checks, // live STATUS observation
 };
 
 /** Where a picker row's options come from.

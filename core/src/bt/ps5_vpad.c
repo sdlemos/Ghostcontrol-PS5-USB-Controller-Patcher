@@ -23,6 +23,9 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -147,6 +150,7 @@ typedef struct {
     int st;
     int remove_when_found;      /* removed while being identified */
     int32_t handle;
+    int32_t target_user;        /* selected once before this creation attempt */
     uint64_t dev;
     uint32_t reject_count;      /* consecutive InsertData refusals (prompt rejects are transient) */
     int insert_confirmed;       /* first accepted InsertData, reset per virtual device */
@@ -157,6 +161,89 @@ static mbus_bind_fn g_bind;
 static int g_ready;                         /* vpad_init succeeded */
 static int32_t g_user = -1;
 static vslot g_slot[HOST_MAX_PADS];
+static pthread_mutex_t connection_check_lock = PTHREAD_MUTEX_INITIALIZER;
+static VpadConnectionCheck connection_checks[HOST_MAX_PADS];
+static _Atomic int startup_tcp_error = -1;
+static _Atomic int trace_slot = -1;
+static uint64_t trace_generation;
+static VpadTraceInput trace_input;
+
+void vpad_trace_select(int slot, uint64_t generation)
+{
+    pthread_mutex_lock(&connection_check_lock);
+    trace_input = (VpadTraceInput){0};
+    trace_generation = generation;
+    atomic_store(&trace_slot, generation && slot >= 0 && slot < HOST_MAX_PADS ? slot : -1);
+    pthread_mutex_unlock(&connection_check_lock);
+}
+
+VpadTraceInput vpad_trace_input(int slot, uint64_t generation)
+{
+    VpadTraceInput result = {0};
+    pthread_mutex_lock(&connection_check_lock);
+    if (generation == trace_generation && slot == atomic_load(&trace_slot))
+        result = trace_input;
+    pthread_mutex_unlock(&connection_check_lock);
+    return result;
+}
+
+int vpad_startup_tcp_error(void)
+{
+    return atomic_load(&startup_tcp_error);
+}
+
+void vpad_connection_track(int slot, uint64_t generation)
+{
+    pthread_mutex_lock(&connection_check_lock);
+    vpad_report_track(&connection_checks[slot], generation, now_ms());
+    pthread_mutex_unlock(&connection_check_lock);
+}
+
+VpadConnectionCheck vpad_connection_check(int slot, uint64_t generation)
+{
+    const VpadConnectionCheck untracked = {
+        .generation = generation, .step = "physical", .klog = "none", .reason = "", .bound_user = -1,
+    };
+    if (slot < 0 || slot >= HOST_MAX_PADS || !generation) return untracked;
+    pthread_mutex_lock(&connection_check_lock);
+    VpadConnectionCheck result = connection_checks[slot];
+    pthread_mutex_unlock(&connection_check_lock);
+    return result.generation == generation ? result : untracked;
+}
+
+static void connection_note(int slot, const char *step, const char *klog,
+                            const char *reason, int32_t code)
+{
+    pthread_mutex_lock(&connection_check_lock);
+    VpadConnectionCheck *check = &connection_checks[slot];
+    const int first = vpad_report_note(check, step, klog, reason, code, now_ms());
+    const uint64_t generation = check->generation;
+    const long elapsed = check->first_failure.elapsed_ms;
+    pthread_mutex_unlock(&connection_check_lock);
+    if (first)
+        log_line("vpad first failure slot=%d generation=%llu step=%s reason=%s code=%#x elapsed_ms=%ld",
+                 slot, (unsigned long long)generation, step, reason, (unsigned)code, elapsed);
+}
+
+static void connection_bound(int slot, int32_t user)
+{
+    pthread_mutex_lock(&connection_check_lock);
+    VpadConnectionCheck *check = &connection_checks[slot];
+    check->bound_user = user;
+    (void)vpad_report_note(check, "bound", NULL, "", 0, now_ms());
+    pthread_mutex_unlock(&connection_check_lock);
+}
+
+static void connection_retired(int slot)
+{
+    pthread_mutex_lock(&connection_check_lock);
+    VpadConnectionCheck *check = &connection_checks[slot];
+    if (check->generation) {
+        (void)vpad_report_note(check, "physical", "none", "", 0, now_ms());
+        check->bound_user = -1;
+    }
+    pthread_mutex_unlock(&connection_check_lock);
+}
 
 /* The identification under way: one at a time, so a DEVICE_ADDED line can
  * only belong to the device just asked for. */
@@ -267,16 +354,22 @@ void notify(const char *fmt, ...)
 #define GC_GH5_KLOG_DEV_OPTIN 0
 #endif
 #define GC_GH5_KLOG_DEV_MARKER "/data/ghostcontrol-app-service/gh5-klog-device.enable"
+static const char *log_open_failure;
+static int log_open_error;
+
 static int log_source_open(void)
 {
     struct sockaddr_in sin;
     int fd;
+    log_open_failure = "log_source_busy";
+    log_open_error = 0;
     if (g_log_close_uncertain || g_log_fd >= 0) return -1;
 #if GC_GH5_KLOG_DEV_OPTIN
     {
         struct stat marker;
         if (lstat(GC_GH5_KLOG_DEV_MARKER, &marker) == 0) {
             if (!S_ISREG(marker.st_mode)) {
+                log_open_failure = "log_marker_invalid";
                 log_line("GH5_KLOG_R8 direct marker not regular; refusing identification path=%s",
                          GC_GH5_KLOG_DEV_MARKER);
                 return -1;
@@ -284,6 +377,8 @@ static int log_source_open(void)
             fd = open("/dev/klog", O_RDONLY | O_NONBLOCK);
             if (fd < 0) {
                 int e = errno;
+                log_open_failure = e == EBUSY ? "log_reader_busy" : "log_device_open";
+                log_open_error = e;
                 log_line("GH5_KLOG_R8 direct /dev/klog requested but open failed errno=%d (%s); "
                          "no TCP fallback, no AddDevice", e, strerror(e));
                 log_line("GH5_KLOG_R9 source=devklog open_state=%s errno=%d "
@@ -299,6 +394,8 @@ static int log_source_open(void)
         }
         if (errno != ENOENT) {
             int e = errno;
+            log_open_failure = "log_marker_invalid";
+            log_open_error = e;
             log_line("GH5_KLOG_R8 direct marker inspection failed errno=%d (%s); "
                      "no AddDevice", e, strerror(e));
             return -1;
@@ -307,6 +404,8 @@ static int log_source_open(void)
     }
 #endif
     fd = socket(AF_INET, SOCK_STREAM, 0);
+    log_open_failure = "tcp_socket";
+    if (fd < 0) log_open_error = errno;
 
     if (fd >= 0) {
         memset(&sin, 0, sizeof sin);
@@ -316,6 +415,8 @@ static int log_source_open(void)
         if (connect(fd, (struct sockaddr *)&sin, sizeof sin) == 0) {
             const int flags = fcntl(fd, F_GETFL);
             if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+                log_open_failure = "tcp_setup";
+                log_open_error = errno;
                 log_line("vpad: TCP kernel log nonblocking setup failed: errno %d", errno);
                 if (close(fd) != 0) g_log_close_uncertain = 1;
                 return -1;
@@ -326,10 +427,14 @@ static int log_source_open(void)
                      "provider_payload_unverified=1");
             return fd;
         }
+        log_open_error = errno;
+        log_open_failure = log_open_error == ECONNREFUSED ? "tcp_refused" :
+                           log_open_error == ETIMEDOUT ? "tcp_timeout" : "tcp_connect";
         if (close(fd) != 0) { g_log_close_uncertain = 1; return -1; }
     }
 #if GC_GH5_TCP_ONLY
     log_line("GH5_TCP_R10 TCP_ONLY: TCP server unavailable; /dev/klog fallback disabled; AddDevice not called");
+    log_line("vpad: TCP 127.0.0.1:3232 failure=%s errno=%d", log_open_failure, log_open_error);
     return -1;
 #else
     fd = open("/dev/klog", O_RDONLY | O_NONBLOCK);
@@ -337,6 +442,10 @@ static int log_source_open(void)
         g_log_is_dev = 1;
         log_line("vpad: kernel log source=/dev/klog fd=%d", fd);
         return fd;
+    }
+    if (errno == EBUSY) {
+        log_open_failure = "log_reader_busy";
+        log_open_error = EBUSY;
     }
     log_line("vpad: no kernel log (no server on 3232, /dev/klog errno %d)", errno);
     return -1;
@@ -550,25 +659,11 @@ static int log_source_read(void)
  * (nobody else signed in, or that id is not signed in) the default applies. */
 int32_t vpad_choose_user(const int32_t login[4], int32_t init, int32_t fore, const char *want)
 {
-    int i, n = 0;
-
-    for (i = 0; i < 4; i++) if (login[i] != -1 && login[i] != 0) n++;
-    if (n == 0) return -1;                                       /* nobody is signed in */
-
-    if (want && *want) {
-        if (strcmp(want, "other") == 0) {
-            for (i = 0; i < 4; i++)
-                if (login[i] != -1 && login[i] != 0 && login[i] != init) return login[i];
-        } else {
-            char *end;
-            unsigned long id = strtoul(want, &end, 16);
-            if (end != want && *end == '\0')
-                for (i = 0; i < 4; i++) if (login[i] != -1 && (uint32_t)login[i] == (uint32_t)id) return login[i];
-        }
-    }
-    for (i = 0; i < 4; i++) if (init != -1 && login[i] == init) return init;
-    for (i = 0; i < 4; i++) if (fore != -1 && login[i] == fore) return fore;
-    for (i = 0; i < 4; i++) if (login[i] != -1 && login[i] != 0) return login[i];
+    const int32_t preferred = vpad_explicit_user(login, init, want);
+    if (preferred != -1) return preferred;
+    for (int i = 0; i < 4; i++) if (init != -1 && init != 0 && login[i] == init) return init;
+    for (int i = 0; i < 4; i++) if (fore != -1 && fore != 0 && login[i] == fore) return fore;
+    for (int i = 0; i < 4; i++) if (login[i] != -1 && login[i] != 0) return login[i];
     return -1;
 }
 
@@ -601,6 +696,43 @@ static int32_t main_user(void)
                  (unsigned)login[3], want[0] ? ", bind_user=" : "", want);
     }
     return vpad_choose_user(login, init, fore, want);
+}
+
+static int32_t slot_user(int slot, const char **reason)
+{
+    char path[48], want[40];
+    snprintf(path, sizeof path, "/data/ghosttooth/bind_user_%d", slot + 1);
+    const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno != ENOENT && errno != ENOTDIR) {
+            *reason = "user_rule_unavailable";
+            return -1;
+        }
+        return main_user();
+    }
+    struct stat st;
+    ssize_t length = -1;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+        st.st_size < (off_t)sizeof want)
+        length = read(fd, want, sizeof want);
+    if (close(fd) != 0 || length <= 0 || length >= (ssize_t)sizeof want ||
+        length != st.st_size || memchr(want, '\0', (size_t)length)) {
+        *reason = "user_rule_unavailable";
+        return -1;
+    }
+    while (length && isspace((unsigned char)want[length - 1])) --length;
+    want[length] = '\0';
+    const char *requested = want;
+    while (isspace((unsigned char)*requested)) ++requested;
+    if (!*requested) {
+        *reason = "user_rule_unavailable";
+        return -1;
+    }
+    int32_t login[4] = {-1, -1, -1, -1}, init = -1;
+    *reason = "slot_user_not_signed_in";
+    if (sceUserServiceGetLoginUserIdList(login) != 0) return -1;
+    if (sceUserServiceGetInitialUser(&init) != 0) init = -1;
+    return vpad_explicit_user(login, init, requested);
 }
 
 #ifndef GC_VPAD_RAISE_CREDS
@@ -668,6 +800,38 @@ int vpad_creds_raise(void)
     return g_raised || elevate();
 }
 
+/* Check reachability once at startup. The actual handshake reports separate
+ * evidence about the log stream, and does not depend on this sample. */
+static int vpad_probe_tcp(void)
+{
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return errno;
+    struct sockaddr_in address = {0};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(3232);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int error = 0;
+    const int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        error = errno;
+    } else if (connect(fd, (struct sockaddr *)&address, sizeof address) != 0) {
+        error = errno;
+        if (error == EINPROGRESS) {
+            struct pollfd pending = {fd, POLLOUT, 0};
+            const int ready = poll(&pending, 1, 150);
+            if (ready < 0) error = errno;
+            else if (ready == 0) error = ETIMEDOUT;
+            else {
+                socklen_t length = sizeof error;
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0)
+                    error = errno;
+            }
+        }
+    }
+    close(fd);
+    return error;
+}
+
 int vpad_init(void)
 {
     static const char *const mbus[] = {
@@ -680,6 +844,7 @@ int vpad_init(void)
     /* Route vpad diagnostics to a retrievable, rotating file; otherwise they
      * go to stderr, which the resident companion does not persist. */
     (void)log_open("/data/ghostcontrol-app-service/vpad.log");
+    atomic_store(&startup_tcp_error, vpad_probe_tcp());
 
 #if GC_VPAD_RAISE_CREDS
     if (!elevate()) return 0;
@@ -795,6 +960,7 @@ static void start_adddevice_after_drain(int slot)
     /* Any AddDevice call may create an object; fence retries before invoking it. */
     g_slot[slot].add_attempted = 1;
     r = scePadVirtualDeviceAddDevice(param, VIRTUAL_DEVICE_DUALSENSE);
+    connection_note(slot, "add", NULL, "", r);
     g_add_result = r;
 #if GC_VPAD_TEST_TRACE
     if ((uint32_t)r == 0x803B0006u)
@@ -816,23 +982,28 @@ static void start_adddevice_after_drain(int slot)
 
 static void start_identification(int slot)
 {
-    if (g_user == -1) g_user = main_user(); /* signed in since */
-    if (g_user == -1) {
-        log_line("slot %d: nobody signed in, no virtual pad", slot);
+    const char *reason = "no_user";
+    g_slot[slot].target_user = slot_user(slot, &reason);
+    if (g_slot[slot].target_user == -1) {
+        log_line("slot %d: user assignment waiting (%s), no virtual pad", slot, reason);
+        connection_note(slot, "user", NULL, reason, 0);
         g_slot[slot].st = VP_FAILED;
         return;
     }
 #if GC_VPAD_RAISE_CREDS
     if (!vpad_creds_raise()) {
+        connection_note(slot, "backend", NULL, "backend_unavailable", 0);
         g_slot[slot].st = VP_FAILED;
         return;
     }
 #endif
     g_log_fd = log_source_open();
     if (g_log_fd < 0) {
+        connection_note(slot, "klog_open", NULL, log_open_failure, log_open_error);
         g_slot[slot].st = VP_FAILED;
         return;
     }
+    connection_note(slot, "preflight", g_log_is_dev ? "device" : "tcp", "", 0);
     g_log_bytes = g_log_lines = g_log_mbus_events = g_log_device_added = 0;
     g_log_eof = g_log_read_errno = 0;
     g_preflight_elapsed_ms = 0;
@@ -847,6 +1018,9 @@ static void start_identification(int slot)
     }
 #endif
     if (!log_source_read() || g_line_len || g_line_overflow) {
+        connection_note(slot, "preflight", NULL,
+                        g_log_eof ? "log_eof" : g_log_read_errno ? "log_read" : "log_pending",
+                        g_log_read_errno);
         log_line("slot %d: kernel log not ready for identification (eof=%d read_errno=%d partial=%zu); AddDevice not called",
                  slot, g_log_eof, g_log_read_errno, g_line_len);
         log_source_close();
@@ -872,6 +1046,9 @@ static void poll_preflight(long now)
     else if (!drained || partial || elapsed < GC_GH5_TCP_PREFLIGHT_MS)
         return;
     if (failure) {
+        connection_note(slot, "preflight", NULL,
+                        g_log_eof ? "log_eof" : g_log_read_errno ? "log_read" : "log_pending",
+                        g_log_read_errno);
         log_line("GH5_TCP_R10 preflight_aborted slot=%d reason=%s bytes=%llu partial=%zu "
                  "eof=%d read_errno=%d; AddDevice_called=0", slot, failure,
                  (unsigned long long)g_log_bytes, g_line_len, g_log_eof, g_log_read_errno);
@@ -962,6 +1139,14 @@ static void finish_identification(long now, int drained)
     }
     log_source_close();
     if (g_matches != 1 || incomplete) {
+        const char *reason = g_log_read_errno ? "log_read" :
+            g_log_eof && !g_log_is_dev ? "log_eof" :
+            g_matches > 1 ? "match_ambiguous" :
+            incomplete ? "log_pending" :
+            !g_log_bytes && !g_log_is_dev ? "tcp_silent" :
+            !g_log_device_added ? "event_missing" : "match_missing";
+        connection_note(slot, "add", NULL, reason,
+                        g_log_read_errno ? g_log_read_errno : g_add_result);
         /* Unknown identities must not be bound or deleted. */
         log_line("slot %d: virtual pad not identified (%d candidates, incomplete_log=%d), left alone",
                  slot, g_matches, incomplete);
@@ -984,17 +1169,19 @@ static void finish_identification(long now, int drained)
         memset(v, 0, sizeof *v);
         return;
     }
-    r = g_bind(v->dev, g_user);
+    r = g_bind(v->dev, v->target_user);
     log_line("slot %d: device %#llx bound to user %#x: %#x", slot, (unsigned long long)v->dev,
-             (unsigned)g_user, (unsigned)r);
+             (unsigned)v->target_user, (unsigned)r);
     if (r != 0) {
         /* Retain identified devices after a failed bind. */
+        connection_note(slot, "identified", NULL, "bind_failed", r);
         if (scePadVirtualDeviceDeleteDevice(v->handle) != 0)
             v->st = VP_DELETE_FAILED;
         else memset(v, 0, sizeof *v);
         return;
     }
     v->st = VP_READY;
+    connection_bound(slot, v->target_user);
 }
 
 void vpad_poll(long now)
@@ -1091,16 +1278,30 @@ void vpad_update(int slot, const pad_state *st)
     /* Retry transient insert failures without invalidating an owned pad. */
     {
         int32_t ir = scePadVirtualDeviceInsertData(g_slot[slot].handle, &d);
+        if (atomic_load(&trace_slot) == slot) {
+            pthread_mutex_lock(&connection_check_lock);
+            if (slot == atomic_load(&trace_slot) &&
+                trace_generation == connection_checks[slot].generation) {
+                trace_input = (VpadTraceInput){
+                    .buttons=d.buttons, .result=ir, .sent_ms=d.timestamp / 1000u,
+                    .axes={d.lx,d.ly,d.rx,d.ry,d.l2,d.r2}, .valid=1,
+                };
+            }
+            pthread_mutex_unlock(&connection_check_lock);
+        }
         if (ir != 0) {
             uint32_t n = ++g_slot[slot].reject_count;
+            if (n == 1u) connection_note(slot, "bound", NULL, "input_refused", ir);
             if (n == 1u || (n % 600u) == 0u)
                 log_line("slot %d: InsertData refused %#x (count %u), still feeding",
                          slot, (unsigned)ir, n);
         } else {
+            if (!g_slot[slot].insert_confirmed || g_slot[slot].reject_count)
+                connection_note(slot, "ready", NULL, "", 0);
             if (!g_slot[slot].insert_confirmed) {
                 log_line("slot %d: first InsertData accepted device=%#llx handle=%#x user=%#x",
                          slot, (unsigned long long)g_slot[slot].dev,
-                         (unsigned)g_slot[slot].handle, (unsigned)g_user);
+                         (unsigned)g_slot[slot].handle, (unsigned)g_slot[slot].target_user);
                 g_slot[slot].insert_confirmed = 1;
             }
             if (g_slot[slot].reject_count) {
@@ -1118,6 +1319,7 @@ void vpad_remove(int slot)
     vslot *v;
 
     if (slot < 0 || slot >= HOST_MAX_PADS) return;
+    connection_retired(slot);
     v = &g_slot[slot];
     switch (v->st) {
     case VP_READY:

@@ -31,6 +31,12 @@ Section build_screen_setup()
                 {.label="Cancel", .value="",
                  .note="Close the draft without saving anything.",
                  .state=RowState::action, .command="SETUP_CANCEL"},
+                {.label="Gravar comandos", .value="",
+                 .note="Grava até 30 segundos do controle selecionado em vpad.log.",
+                 .state=RowState::action, .command="SETUP_TRACE_START"},
+                {.label="Parar gravação", .value="",
+                 .note="Encerra a captura e mantém os registros em vpad.log.",
+                 .state=RowState::action, .command="SETUP_TRACE_STOP"},
                 /* Custom setup: the guided walk without the running order. The
                  * core's non-guided arm (SETUP_ARM <target>) captures exactly
                  * one control, so the row is a picker of the button targets the

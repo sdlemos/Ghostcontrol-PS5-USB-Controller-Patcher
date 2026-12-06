@@ -1226,6 +1226,13 @@ void ServiceSnapshot::run_fetch(const Command &command, std::string &reply)
     f.body = reached ? std::string(reply.c_str()) : std::string();
     f.reached = reached; f.valid = JsonReply(f.body).success();
     f.state = !reached ? ResultState::transport_failed : f.valid ? ResultState::acknowledged : ResultState::rejected;
+    f.detail.clear();
+    if (reached && !f.valid && std::string_view(command.name).starts_with("UPDATE_")) {
+        f.detail = hex_field(f.body, "detail");
+        if (f.detail.empty()) f.detail = json_string_field(f.body, "error");
+        for (char &c : f.detail)
+            if (c == '_' || static_cast<unsigned char>(c) < 32 || c == 127) c = ' ';
+    }
     f.generation = ++fetch_generation_;
     if (command.fetch_request_id) fetch_requests_[command.fetch_request_id] = f;
 }
@@ -1249,6 +1256,7 @@ void ServiceSnapshot::fetch_endpoint(const char *name, std::string &reply)
         ++view_.polls; view_.link = valid ? Link::up : Link::down;
         view_.detail = valid ? "" : reached ? "Invalid status reply" : gc_client_result_text(static_cast<GcClientResult>(result));
         if (valid) view_.status_json = body;
+        view_.connection_checks = valid ? parse_connection_checks(body) : ConnectionChecks{};
     }
     if (!valid) return; // retain this endpoint's last-good view, not fresh validity
     if (std::strcmp(name, "RUNTIME_GET") == 0) view_.runtime_json = body;

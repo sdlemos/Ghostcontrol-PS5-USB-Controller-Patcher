@@ -5,8 +5,13 @@
 
 #include "gc_update_policy.h"
 
+int gc_update_check_source(GcUpdateSource source, const char *current_version,
+                           int include_prereleases, GcUpdateInfo *info,
+                           char *error, size_t error_size);
 int gc_update_check(const char *current_version, int include_prereleases,
                     GcUpdateInfo *info, char *error, size_t error_size);
 int gc_update_download(const char *root, const GcUpdateInfo *info,
                        char *error, size_t error_size);
+int gc_update_verify_staged(const char *root, const GcUpdateInfo *info,
+                            char *error, size_t error_size);
 int gc_update_rollback(const char *root, char *error, size_t error_size);

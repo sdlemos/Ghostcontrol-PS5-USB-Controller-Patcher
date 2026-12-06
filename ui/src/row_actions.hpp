@@ -16,8 +16,7 @@ inline const char *command_capability(std::string_view command)
     if (command == "PROFILES" || command.starts_with("PROFILE_")) return "profiles";
     if (command.starts_with("SETUP_")) return "setup";
     if (command.starts_with("BLUETOOTH_")) return "bluetooth";
-    if (command == "UPDATE_CHECK") return "update_check";
-    if (command.starts_with("UPDATE_")) return "update_execution";
+    if (command.starts_with("UPDATE_")) return "update_sources";
     if (command == "CONSOLE_ID") return "console_id";
     if (command == "CONTROLLER_SAVE" || command == "CONTROLLERS" ||
         command == "CONTROLLER_OUTPUT_SET") return "controller_rules";

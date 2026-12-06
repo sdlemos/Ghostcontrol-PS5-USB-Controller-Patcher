@@ -8,3 +8,4 @@
 int gc_notify_build_json(char *output, size_t output_size,
                          const char *detail, unsigned notification_id);
 int gc_notify_send(const char *detail);
+int gc_notify_send_native(const char *message);

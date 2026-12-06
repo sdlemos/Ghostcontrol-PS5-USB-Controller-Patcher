@@ -88,7 +88,7 @@ clean:
 	rm -f "$(TARGET)" ../ELF-SHA256.txt
 
 app-service test-app-service print-app-service deploy release console-test-audio-capture legacy:
-	@printf '%s\n' '$@ is unavailable in the GH5 bundle. See COMPILE-PS5-FIRST.md.' >&2; exit 2
+	@printf '%s\n' '$@ is unavailable in the GH5 bundle. See the Build section in README.md.' >&2; exit 2
 
 print-target:
 	@printf '%s\n' "$(TARGET)"

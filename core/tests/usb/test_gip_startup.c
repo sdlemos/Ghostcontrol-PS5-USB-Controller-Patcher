@@ -57,6 +57,55 @@ static int keep_running(void*unused){(void)unused;return atomic_load(&worker_con
 static void*worker(void*arg){FakeFeed*f=arg;
  int rc=xbox_gip_handshake(f->fd,f->ep,0x045e,0x0b12,&f->xbox,keep_running,NULL);
  return (void*)(intptr_t)rc;}
+
+static void check_xbox_one_usb(FakeFeed *feed, int fd)
+{
+    uint8_t report[64];
+    ScePadData pad = {0};
+    const uint8_t pressed[] = {
+        0x20, 0x00, 0x01, 0x0e,
+        0xf0, 0x19,
+        0xff, 0x03, 0x00, 0x02,
+        0xff, 0x7f, 0x00, 0x80, 0x00, 0x80, 0xff, 0x7f
+    };
+    const uint8_t released[sizeof pressed] = {0x20, 0x00, 0x02, 0x0e};
+    const uint32_t expected_buttons =
+        SCE_PAD_BUTTON_CROSS | SCE_PAD_BUTTON_CIRCLE |
+        SCE_PAD_BUTTON_SQUARE | SCE_PAD_BUTTON_TRIANGLE |
+        SCE_PAD_BUTTON_UP | SCE_PAD_BUTTON_RIGHT | SCE_PAD_BUTTON_L1 |
+        SCE_PAD_BUTTON_L2 | SCE_PAD_BUTTON_R2;
+
+    puts("Xbox One USB 045e:02dd (simulated)");
+    reset(feed, PAD_STREAMING, fd);
+    CHECK(xbox_gip_handshake(feed->fd, feed->ep, 0x045e, 0x02dd,
+                             &feed->xbox, NULL, NULL) == 1);
+    const uint32_t initial_length =
+        xbox_take_initial_report(&feed->xbox, report, sizeof report);
+    CHECK(initial_length == sizeof held_input);
+    if (initial_length != sizeof held_input)
+        return;
+    CHECK(xbox_handle_packet(feed->fd, feed->ep, report, initial_length,
+                             &pad, &feed->xbox) == 1);
+    CHECK(pad.buttons == (SCE_PAD_BUTTON_CROSS | SCE_PAD_BUTTON_L1));
+
+    CHECK(xbox_handle_packet(feed->fd, feed->ep, pressed, sizeof pressed,
+                             &pad, &feed->xbox) == 1);
+    CHECK(pad.connected && pad.buttons == expected_buttons);
+    CHECK(pad.analogButtons.l2 == 255 && pad.analogButtons.r2 == 127);
+    CHECK(pad.leftStick.x == 255 && pad.leftStick.y == 255);
+    CHECK(pad.rightStick.x == 0 && pad.rightStick.y == 0);
+
+    CHECK(xbox_handle_packet(feed->fd, feed->ep, released, sizeof released - 1,
+                             &pad, &feed->xbox) == 0);
+    CHECK(pad.buttons == expected_buttons && feed->xbox.input_count == 2);
+    CHECK(xbox_handle_packet(feed->fd, feed->ep, released, sizeof released,
+                             &pad, &feed->xbox) == 1);
+    CHECK(pad.connected && pad.buttons == 0);
+    CHECK(pad.analogButtons.l2 == 0 && pad.analogButtons.r2 == 0);
+    CHECK(pad.leftStick.x == 128 && pad.leftStick.y == 128);
+    CHECK(pad.rightStick.x == 128 && pad.rightStick.y == 128);
+}
+
 int main(void){
  static FakeFeed feed;uint8_t report[64];ScePadData pad;int pipe_fds[2];
  pthread_t thread;void*result=NULL;pthread_mutex_t dispatch=PTHREAD_MUTEX_INITIALIZER;
@@ -73,6 +122,7 @@ int main(void){
  CHECK((pad.buttons&SCE_PAD_BUTTON_L1)!=0);
  CHECK(feed.xbox.input_count==1);CHECK(feed.xbox.cached_pad_valid==1);
  CHECK(feed.xbox.pending_input_valid==0);
+ check_xbox_one_usb(&feed,pipe_fds[0]);
  reset(&feed,PAD_ANNOUNCES,pipe_fds[0]);
  CHECK(xbox_gip_handshake(feed.fd,feed.ep,0x045e,0x0b12,&feed.xbox,NULL,NULL)==1);
  CHECK(feed.xbox.pending_input_valid==0);

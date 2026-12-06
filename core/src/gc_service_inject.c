@@ -893,7 +893,10 @@ static void apply_bt(long now)
             int accepted = vpad_add(slot);
             source_snapshot_lock();
             if (epoch == slot_epoch[slot] && !want_remove[slot]) {
-                if (accepted) { want_add[slot] = 0; backend_added[slot] = 1; }
+                if (accepted) {
+                    vpad_connection_track(slot, source_info[slot].connection_generation);
+                    want_add[slot] = 0; backend_added[slot] = 1;
+                }
                 else add_retry_at[slot] = now + 1000;
             }
             source_snapshot_unlock();
@@ -2211,7 +2214,10 @@ void gc_service_inject_tick(long now)
             int accepted = vpad_add(slot);
             source_snapshot_lock();
             if (epoch == slot_epoch[slot] && !want_remove[slot]) {
-                if (accepted) backend_added[slot] = 1;
+                if (accepted) {
+                    vpad_connection_track(slot, source_info[slot].connection_generation);
+                    backend_added[slot] = 1;
+                }
                 else add_retry_at[slot] = now + 1000;
             }
             source_snapshot_unlock();
@@ -2219,22 +2225,30 @@ void gc_service_inject_tick(long now)
         }
     }
     if (inject_ready) vpad_poll(now);
-#if GC_GH5_USB_DIAGNOSTIC || GC_GH5_TCP_PREFLIGHT_MS > 0
-    /* Release queued state only if AddDevice was never called. */
+    /* Return a failed pre-AddDevice request to the normal source dispatcher. */
     if (inject_ready) {
         for (int slot = 0; slot < HOST_MAX_PADS; ++slot) {
-            if (!vpad_retryable(slot)) continue;
             source_snapshot_lock();
-            if (usb_owned[slot] && backend_added[slot] && !want_remove[slot]) {
+            int retry_bt = bt_owned[slot] && source_info[slot].connected &&
+                           output_allowed[slot] && !retirement_pending[slot] &&
+                           !policy_revoked[slot];
+            int retry = retry_bt;
+#if GC_GH5_USB_DIAGNOSTIC || GC_GH5_TCP_PREFLIGHT_MS > 0
+            retry = retry || usb_owned[slot];
+#endif
+            retry = retry && backend_added[slot] && !want_remove[slot] &&
+                    vpad_retryable(slot);
+            if (retry) {
                 backend_added[slot] = 0;
                 add_retry_at[slot] = now + 1000;
-                log_line("GH5_VDA_R11 safe_pre_add_retry slot=%d delay_ms=1000 "
-                         "AddDevice_never_called=1; uncertain_device_not_retried", slot);
+                if (retry_bt) want_add[slot] = 1;
             }
             source_snapshot_unlock();
+            if (retry)
+                log_line("GH5_VDA_R11 safe_pre_add_retry slot=%d source=%s delay_ms=1000 "
+                         "AddDevice_never_called=1", slot, retry_bt ? "bluetooth" : "usb");
         }
     }
-#endif
     refresh_policy();
     push_sources();
 }

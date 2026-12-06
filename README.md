@@ -8,7 +8,29 @@
 
 # Ghostcontrol
 
-## Toolbox 2.2.6
+## Toolbox 2.2.8
+
+A Toolbox 2.2.8 do fork `sdlemos` mantém o título `PPSA62838`. Extraia a pasta `PPSA62838` do ZIP para o diretório de aplicativos homebrew do console. O ZIP já inclui o serviço. O ELF avulso serve para quem prefere iniciar o mesmo serviço pelo carregador de ELF.
+
+- [Aplicativo completo para PS5](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/releases/download/v2.2.8/Ghostcontrol-Toolbox-2.2.8-PPSA62838.zip)
+- [GhosttoothAPI.elf avulso](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/releases/download/v2.2.8/GhosttoothAPI.elf)
+- [Notas da versão e hashes SHA-256](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/releases/tag/v2.2.8)
+
+Quem usa a Toolbox 2.2.6 pode instalar a 2.2.8 uma vez com o ZIP acima. A 2.2.6 consulta apenas o projeto original.
+
+Em **Updates**, escolha **Verificar atualizações**. A Toolbox compara os canais `sdlemos` e `StonedModder`, mostra o resultado de cada consulta e destaca a versão mais recente elegível. Em **Baixar atualização**, escolha a origem. Só versões posteriores à instalada podem ser baixadas. O instalador confere a origem, o tamanho, o SHA-256, o título e a versão do pacote escolhido. Use a Toolbox e o `GhosttoothAPI.elf` da mesma versão para habilitar os dois canais.
+
+Abra **Diagnostics → Etapas da conexão** para acompanhar cada slot, do primeiro relatório decodificado à primeira entrada aceita pelo controle virtual. A primeira falha da conexão fica registrada mesmo quando uma nova tentativa segura consegue avançar. No assistente, selecione o controle e use **Gravar comandos** para registrar até 30 segundos em `/data/ghostcontrol-app-service/vpad.log`. Use **Parar gravação** para encerrar antes.
+
+A captura reúne amostras do relatório bruto, do último estado decodificado e da saída virtual mais recente. A idade da saída ajuda a distinguir um envio anterior de um comando que acabou de chegar.
+
+A Toolbox também envia avisos nativos ao sistema do PS5. A abertura indica o estado inicial da porta TCP 3232. Ao conectar um controle, os avisos mostram a detecção, a decodificação, a abertura da fonte TCP e a primeira entrada aceita. Falhas indicam a etapa observada. Uma conexão TCP recusada ou silenciosa, por si só, não identifica um processo concorrente.
+
+Para indicar um usuário por slot virtual, crie `/data/ghosttooth/bind_user_1` até `/data/ghosttooth/bind_user_4` conforme os números exibidos na Toolbox. Cada arquivo aceita o ID hexadecimal do usuário ou `other` para selecionar outro usuário conectado. Com um usuário explícito indisponível, o slot aguarda antes de criar o controle virtual. Slots sem arquivo próprio usam a configuração global existente em `/data/ghosttooth/bind_user`.
+
+O Xbox One `045e:02dd` tem regressão USB GIP simulada em PC. O teste anterior no PS5 confirmou a conexão de um DS3 por USB e os avisos nativos. As combinações com múltiplos jogadores, a atualização no console e o Xbox One ainda precisam de teste físico. Consulte a [matriz de compatibilidade](Supported_controllers.md#ghostcontrol-toolbox) e as [notas de teste](CHANGELOG.md#228).
+
+### Histórico da Toolbox 2.2.6
 
 A Toolbox 2.2.6 do fork `sdlemos` integra as correções da V19.6 sobre a base oficial 2.2.5-beta. O aplicativo mantém o título `PPSA62838`.
 
@@ -26,7 +48,7 @@ A Toolbox 2.2.6 do fork `sdlemos` integra as correções da V19.6 sobre a base o
 | Wii Remote e Nunchuk | O `057E:0306` alterna entre mapa deitado sem acessório e mapa vertical com Nunchuk. A extensão fornece o analógico esquerdo, C → L1 e Z → L2. A retirada libera esses comandos. |
 | PS2 USB | O Twin USB `0810:0001` usa a porta 1 pelo perfil HID. O teste no PS5 confirmou entrada no controle virtual e cerca de 115 segundos em `READY`. |
 
-O mapa Wii desta versão cobre botões e eixos. A validação física da Toolbox 2.2.6 e do mapa Wii no emulador ainda está pendente. Use a release do fork para instalar esta build. O atualizador embutido consulta as publicações do projeto original.
+O mapa Wii desta versão cobre botões e eixos. A validação física da Toolbox 2.2.6 e do mapa Wii no emulador ainda está pendente.
 
 [Histórico desde a 2.2.5-beta](docs/V19.6-ALTERACOES.md) · [Inventário de fontes](docs/V19.6-INVENTARIO.md) · [Mapas completos de PS2 e Wii](docs/V19.6-PS2-WII-NUNCHUK.md)
 
@@ -38,7 +60,7 @@ O mapa Wii desta versão cobre botões e eixos. A validação física da Toolbox
 
 | | |
 |---|---|
-| Versão deste fork | **2.2.6** — [Release](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/releases/tag/v2.2.6) |
+| Versão publicada do fork | **2.2.8** — [Release](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/releases/tag/v2.2.8) |
 | Upstream reference | **2.2.5-beta** — native Toolbox title (PPSA62838 lineage) |
 | Layout | `core/` service · `ui/` homebrew app · `GhosttoothAPI/` companion ELF |
 | Private dev tree | [`ghostcontrol-toolbox-2.0`](https://github.com/StonedModder/ghostcontrol-toolbox-2.0) (this repo is the clean product mirror) |
@@ -139,7 +161,7 @@ The app never injects into ShellUI. It is a normal homebrew title with ordinary 
 - UI kit + native deps fetched by `tools/fetch-deps.sh` (pinned in `tools/deps.lock`)
 - A DualSense (or another pad the Toolbox can drive) for the menus while you configure a custom controller
 
-Supported USB matrix (1.x baseline, still useful): [`Supported_controllers.md`](Supported_controllers.md). Adding devices: [`othercontrollersGuide.md`](othercontrollersGuide.md).
+Controller compatibility (Toolbox and legacy Manba USB patch) is documented in [`Supported_controllers.md`](Supported_controllers.md). For adding devices, see [`othercontrollersGuide.md`](othercontrollersGuide.md).
 
 ---
 
@@ -148,20 +170,22 @@ Supported USB matrix (1.x baseline, still useful): [`Supported_controllers.md`](
 ```sh
 export PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk
 
-# Companion service (load this on :9021)
-make -C GhosttoothAPI
+# Companion used by the 2.2.8 package
+make -C GhosttoothAPI VARIANT=gh5-mapped
 
 # Native Toolbox title (packages the companion into the app assets)
 make -C ui deps
 make -C ui app \
-  GHOSTTOOTH_ELF="$PWD/GhosttoothAPI/GhosttoothAPI.elf" \
-  GHOSTTOOTH_NOTICES="docs/release-notices/ps5-homebrew-ui-NOTICES.md"
+  GHOSTTOOTH_ELF="$PWD/GhosttoothAPI/GhosttoothAPI-gh5-mapped.elf" \
+  GHOSTTOOTH_NOTICES="$PWD/docs/release-notices/ps5-homebrew-ui-NOTICES.md"
 ```
 
 Outputs:
 
-- `GhosttoothAPI/GhosttoothAPI.elf` — resident companion
+- `GhosttoothAPI/GhosttoothAPI-gh5-mapped.elf` — serviço da 2.2.8, distribuído como `GhosttoothAPI.elf`
 - `ui` build root / dist title folder + ZIP (kit-generated under the configured `GC_BUILD_ROOT`)
+
+Para a suíte de host (`make test`), instale o compilador C/C++, o Python 3, o `pkg-config` e os cabeçalhos de desenvolvimento do json-c (`libjson-c-dev` no Debian e Ubuntu). Execute `make -C ui test` para rodar os testes públicos da Toolbox.
 
 Deploy helpers: `tools/deploy-app.py`, `tools/deploy-core.py`. Set `PS5_HOST` to your console.
 

@@ -274,7 +274,6 @@ std::string slot_summary(std::string_view status_json, int index)
     else
         text += numeric ? " — reported user " + std::string(bound) + "" :
             bound == "-1" ? " — no user assigned" : " — user unknown";
-    text += " · virtual pad and game input not verified";
     return text;
 }
 
@@ -1410,9 +1409,62 @@ void ToolboxUi::open_overlay_for_row(const Row &row, const ServiceSnapshot::View
     overlay_.open(request, feedback);
 }
 
+void ToolboxUi::activate_update(const Row &row, const ServiceSnapshot::View &service,
+                                hui::ui::Feedback &feedback)
+{
+    if (update_screen_.pending() || row_actions_.pending()) {
+        show_toast("Wait for the current request to finish.");
+        feedback.play(Cue::error);
+        return;
+    }
+    if (!service_ || !action_fresh(row, service) || !UpdateScreen::supports(service)) {
+        show_toast("Start the Ghosttooth API bundled with this Toolbox.");
+        feedback.play(Cue::error);
+        return;
+    }
+    if (std::string_view(row.command) != "UPDATE_DOWNLOAD") {
+        const bool queued = update_screen_.request(row, {}, *service_);
+        show_toast(update_screen_.feedback());
+        feedback.play(queued ? Cue::select : Cue::error);
+        return;
+    }
+
+    const auto &check = update_screen_.check();
+    if (!check.valid || check.recommendation.empty()) {
+        show_toast(!check.valid ? "Check GitHub for updates first." :
+                   "There is no verified newer package to download.");
+        feedback.play(Cue::error);
+        return;
+    }
+
+    OverlayRequest picker;
+    picker.kind = OverlayKind::picker;
+    picker.title = "Choose the update source";
+    picker.label = "Download from";
+    picker.items.push_back("Cancel");
+    picker.item_values.emplace_back();
+    for (const auto &channel : check.channels) {
+        const auto selection = channel.selection();
+        if (selection.empty()) continue;
+        picker.items.push_back(std::string(channel.label) + " · " + channel.tag +
+            (check.newest_is_tied ? " · Tied for newest" :
+             check.recommendation == channel.source ? " · Newest" : ""));
+        picker.item_values.push_back(selection);
+    }
+    overlay_row_ = &row;
+    overlay_.open(picker, feedback);
+}
+
 void ToolboxUi::apply_overlay_result(const Row &row, const OverlayResult &result,
                                      hui::ui::Feedback &feedback)
 {
+    if (row.command && std::string_view(row.command) == "UPDATE_DOWNLOAD") {
+        if (result.item_value.empty() || !service_) return;
+        const bool queued = update_screen_.request(row, result.item_value, *service_);
+        show_toast(update_screen_.feedback());
+        feedback.play(queued ? Cue::select : Cue::error);
+        return;
+    }
     if (service_ && (!picker_fresh(row) || !action_fresh(row, service_->read()) ||
                      !row_capability_supported(row, service_->read()))) {
         show_toast("This control is unavailable. No change was sent.");
@@ -1660,11 +1712,33 @@ std::string ToolboxUi::row_reading(const Row &row, const ServiceSnapshot::View &
     return resolve_live(row.live, fresh_view(service));
 }
 
+static std::vector<std::string> connection_report_lines(const ServiceSnapshot::View &service)
+{
+    using Link = ServiceSnapshot::Link;
+    if (service.link == Link::connecting) return {"Aguardando iniciar a comunicação com a Ghosttooth API."};
+    if (service.link != Link::up) return {"Falha de comunicação com a Ghosttooth API."};
+    if (!service.connection_checks.available)
+        return {"Ghosttooth API · OK", "Diagnóstico indisponível. Confira se o serviço está ativo e atualizado."};
+
+    std::vector<std::string> result = {"Ghosttooth API · OK", service.connection_checks.startup_message()};
+    if (service.connection_checks.slots.empty())
+        result.push_back("Conecte um controle para verificar o caminho de entrada e o TCP 3232.");
+    for (const auto &check : service.connection_checks.slots) {
+        result.emplace_back();
+        const auto steps = check.milestones();
+        result.insert(result.end(), steps.begin(), steps.end());
+    }
+    return result;
+}
+
 void ToolboxUi::update(const hui::InputFrame &input, float dt, hui::ui::Feedback &feedback,
                        const ServiceSnapshot::View &service)
 {
     /* The spirit field drifts whether or not anything is focused. */
     ghostscape_.update(dt);
+    update_screen_.observe(service);
+    if (service_ && update_screen_.complete(*service_))
+        show_toast(update_screen_.feedback());
     rebuild_task(service);
     if(service_) {
         const bool pending=audio_screen_.pending(); audio_screen_.update(*service_);
@@ -1786,6 +1860,11 @@ void ToolboxUi::update(const hui::InputFrame &input, float dt, hui::ui::Feedback
         }
     }
     toast_age_ += dt;
+    if (connection_alert_poll_ != service.polls) {
+        connection_alert_poll_ = service.polls;
+        const auto connection_notice = connection_alerts_.observe(service.connection_checks);
+        if (!connection_notice.empty()) show_toast(connection_notice);
+    }
 
     /* The link coming up is worth a moment: a quick mint flash on the pill. */
     if (have_link_ && last_link_ == ServiceSnapshot::Link::connecting &&
@@ -1983,6 +2062,11 @@ void ToolboxUi::update(const hui::InputFrame &input, float dt, hui::ui::Feedback
 
     if (focus_ == Focus::reader)
     {
+        if (reader_source_ == ReaderSource::connection_checks && connection_reader_poll_ != service.polls) {
+            reader_lines_ = connection_report_lines(service);
+            reader_visual_lines_.clear();
+            connection_reader_poll_ = service.polls;
+        }
         /* A fetch-backed reader rebuilds the moment a fresh reply lands, so
          * Refresh and the first open both fill in without blocking a frame. */
         if (reader_refreshable() && reader_fetch_pending_) {
@@ -2115,11 +2199,13 @@ void ToolboxUi::update(const hui::InputFrame &input, float dt, hui::ui::Feedback
          * focused row" (setup_capture_blocks_confirm). The Setup page's own
          * Cancel row keeps confirm in every capture, so a guide can always be
          * abandoned from the pad instead of only by its timeout. */
-        const bool cancel_row = rows > 0 && row().command &&
-            std::string_view(row().command) == "SETUP_CANCEL";
+        const auto focused_command = rows > 0 && row().command ? std::string_view(row().command) : std::string_view{};
+        const bool stop_row = focused_command == "SETUP_CANCEL" || focused_command == "SETUP_TRACE_STOP";
         const bool activate = confirm &&
-            (!setup_capture_blocks_confirm(service.setup_json) || cancel_row);
-        if (activate && rows > 0 && row().command && std::string_view(row().command)=="AUDIO_UI")
+            (!setup_capture_blocks_confirm(service.setup_json) || stop_row);
+        if (activate && UpdateScreen::handles(focused_command))
+            activate_update(row(), service, feedback);
+        else if (activate && focused_command == "AUDIO_UI")
         {
             const bool accepted=service_ && audio_screen_.press(row(),*service_);
             show_toast(audio_screen_.feedback());
@@ -2232,8 +2318,12 @@ void ToolboxUi::update(const hui::InputFrame &input, float dt, hui::ui::Feedback
                             {{"SETUP_BEGIN", setup_selection_}, {"SETUP_ARM", "guided"}}, timeout);
                     const char *key = toggle_key(chosen.command_argument);
                     // Preserve press intent; never send an inversion of a stale frame copy.
-                    return key ? service_->queue_runtime_toggle(key)
-                               : service_->queue_command(command, argument, timeout);
+                    if (!key) return service_->queue_command(command, argument, timeout);
+                    const bool updates = chosen.command_argument == LiveSource::rt_toggle_include_prereleases;
+                    if (updates && update_screen_.pending()) return false;
+                    const bool queued = service_->queue_runtime_toggle(key);
+                    if (updates && queued) update_screen_.invalidate();
+                    return queued;
                 }, fetch_generation,
                 chosen.command_argument == LiveSource::setup_begin_first_pad
                     ? resolve_argument(chosen.command_argument, service) : std::string(),
@@ -2262,7 +2352,9 @@ void ToolboxUi::update(const hui::InputFrame &input, float dt, hui::ui::Feedback
                 /* A reader row: its own detail lines, or a fetch-backed log
                  * or raw-input view that opens empty and fills from the
                  * reply. Confirm on a live one refreshes it (above). */
-                const ReaderSource source = chosen.reader == ReaderKind::bluetooth_diagnostics
+                const ReaderSource source = chosen.reader == ReaderKind::connection_checks
+                                                ? ReaderSource::connection_checks
+                                            : chosen.reader == ReaderKind::bluetooth_diagnostics
                                                 ? ReaderSource::bluetooth_diagnostics
                                             : chosen.reader == ReaderKind::log_tail
                                                 ? ReaderSource::log_tail
@@ -2271,7 +2363,12 @@ void ToolboxUi::update(const hui::InputFrame &input, float dt, hui::ui::Feedback
                                             : chosen.reader == ReaderKind::setup_raw
                                                 ? ReaderSource::setup_raw
                                                 : ReaderSource::detail;
-                open_reader(chosen.detail, source, feedback);
+                if (source == ReaderSource::connection_checks) {
+                    open_reader(connection_report_lines(service), source, feedback);
+                    connection_reader_poll_ = service.polls;
+                } else {
+                    open_reader(chosen.detail, source, feedback);
+                }
             }
             else
             {

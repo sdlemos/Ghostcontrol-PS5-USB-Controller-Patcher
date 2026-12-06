@@ -109,15 +109,19 @@ int gc_notify_build_json(char *output, size_t output_size,
     return length < 0 || (size_t)length >= output_size ? -1 : length;
 }
 
+int gc_notify_send_native(const char *message)
+{
+    GcNotificationRequest request;
+    memset(&request, 0, sizeof(request));
+    request.target_id = -1;
+    snprintf(request.message, sizeof(request.message), "%s", message ? message : "");
+    return sceKernelSendNotificationRequest(0, &request, sizeof(request), 0);
+}
+
 int gc_notify_send(const char *detail)
 {
-    if (detail && strlen(detail) > 15) {
-        GcNotificationRequest request;
-        memset(&request, 0, sizeof(request));
-        request.target_id = -1;
-        snprintf(request.message, sizeof(request.message), "%s", detail);
-        return sceKernelSendNotificationRequest(0, &request, sizeof(request), 0);
-    }
+    if (detail && strlen(detail) > 15)
+        return gc_notify_send_native(detail);
 
     char payload[4096];
     unsigned id = __atomic_add_fetch(&g_notification_id, 1u,

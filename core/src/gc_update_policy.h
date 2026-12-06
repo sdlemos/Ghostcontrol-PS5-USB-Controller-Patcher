@@ -8,6 +8,7 @@
 #define GC_UPDATE_URL_MAX 512
 #define GC_UPDATE_DIGEST_MAX 65
 #define GC_UPDATE_ASSET_MAX 96
+#define GC_UPDATE_REPOSITORY "Ghostcontrol-PS5-USB-Controller-Patcher"
 
 /* The stable product identity. The native app installs as a folder named for
  * this title ID and every release attaches one app bundle whose name carries
@@ -22,7 +23,14 @@
 #define GC_UPDATE_SIZE_MIN (1u * 1024u * 1024u)
 #define GC_UPDATE_SIZE_MAX (256ull * 1024ull * 1024ull)
 
+typedef enum {
+    GC_UPDATE_SDLEMOS = 0,
+    GC_UPDATE_STONEDMODDER,
+    GC_UPDATE_SOURCE_COUNT
+} GcUpdateSource;
+
 typedef struct {
+    GcUpdateSource source;
     int available;
     char tag[GC_UPDATE_TAG_MAX];
     char asset_name[GC_UPDATE_ASSET_MAX];
@@ -30,6 +38,9 @@ typedef struct {
     char sha256[GC_UPDATE_DIGEST_MAX];
     uint64_t size;
 } GcUpdateInfo;
+
+const char *gc_update_source_name(GcUpdateSource source);
+const char *gc_update_source_owner(GcUpdateSource source);
 
 int gc_update_version_compare(const char *left, const char *right,
                               int *comparison);

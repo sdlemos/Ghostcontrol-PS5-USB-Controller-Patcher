@@ -100,8 +100,22 @@ verify-companion-dist:
 pkg: app
 
 
+# The public mirror ships the focused Toolbox regressions in tools/tests.
+# The complete internal suite can also run in checkouts that include it.
+.PHONY: test-public test-internal
+test: test-public
+ifneq (,$(and $(wildcard tests/test_gc_client.c),$(wildcard $(TOOLS)/test-ui-completion.py)))
+test: test-internal
+endif
+
+test-public:
+	python3 $(TOOLS)/tests/test_updates_ui.py
+	python3 $(TOOLS)/tests/test_connection_diagnostics.py
+	python3 $(TOOLS)/tests/test_setup_trace.py
+	python3 $(TOOLS)/tests/test_toolbox_font_coverage.py
+
 # Host tests only: the socket path needs a console with a service on it.
-test: test-completion test-usability test-qr-assets test-support-cards test-profile-features test-setup-capture-gate
+test-internal: test-completion test-usability test-qr-assets test-support-cards test-profile-features test-setup-capture-gate
 	@mkdir -p $(TEST_DIR)
 	$(HOST_CC) $(HOST_TEST_CFLAGS) -Isrc -o $(TEST_DIR)/gc-client-test \
 		tests/test_gc_client.c src/gc_client.c

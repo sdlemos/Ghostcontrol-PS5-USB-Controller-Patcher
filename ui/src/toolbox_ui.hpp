@@ -16,6 +16,7 @@
 #include "row_actions.hpp"
 #include "service_snapshot.hpp"
 #include "audio_screen.hpp"
+#include "update_screen.hpp"
 
 #include "core/input.hpp"
 #include "gfx/draw_list.hpp"
@@ -252,6 +253,7 @@ class ToolboxUi
         setup_raw,// selected-source SETUP_INPUT cache, not LOG_TAIL or app-native input
         host,     // the snapshot harness's fixed lines: nothing to refresh
         bluetooth_diagnostics,
+        connection_checks,
     };
     /** Opens the reader with these lines. A fetch-backed source starts an
      *  empty panel and queues the fetch; the reply fills it in. */
@@ -267,6 +269,8 @@ class ToolboxUi
     void rebuild_reader_lines(const ServiceSnapshot::Fetch &fetch);
 
     void rebuild_task(const ServiceSnapshot::View &service);
+    void activate_update(const Row &row, const ServiceSnapshot::View &service,
+                         hui::ui::Feedback &feedback);
     void draw_workspace(hui::gfx::DrawList &, const hui::ui::Fonts &,
                         const ServiceSnapshot::View &) const;
     void draw_directory(hui::gfx::DrawList &, const hui::ui::Fonts &) const;
@@ -328,6 +332,7 @@ class ToolboxUi
     ProfileEditor profile_editor_;
     ServiceSnapshot *service_ = nullptr;
     AudioScreen audio_screen_;
+    UpdateScreen update_screen_;
     RowActions row_actions_;
     bool runtime_fetch_queued_ = false;
     unsigned long long action_view_generation_ = 0;
@@ -411,6 +416,9 @@ class ToolboxUi
     std::string now_playing_;
     std::string toast_text_;
     float toast_age_ = 1000.0f;
+    ConnectionAlerts connection_alerts_;
+    unsigned long long connection_alert_poll_ = 0;
+    unsigned long long connection_reader_poll_ = 0;
 
     /* The project logo texture, drawn in the header and on the reader panel.
      * Zero means "not uploaded yet"; no substitute artwork is synthesized. */

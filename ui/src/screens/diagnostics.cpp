@@ -44,6 +44,9 @@ Section build_screen_diagnostics()
                 {"Last Bluetooth error", "-", "Latest radio or connection error and when it happened.",
                  RowState::live, {}, LiveSource::bt_last_failure, nullptr, nullptr, LiveSource::none, OverlayKind::none,
                  0.0f, 0.0f, 0.0f, 0.0f, nullptr, nullptr, {}, ReaderKind::bluetooth_diagnostics},
+                {"Etapas da conexão", "", "Veja o que a Toolbox confirmou para cada controle.",
+                 RowState::action, {}, LiveSource::none, nullptr, nullptr, LiveSource::none,
+                 OverlayKind::none, 0.0f, 0.0f, 0.0f, 0.0f, nullptr, nullptr, {}, ReaderKind::connection_checks},
                 /* The reader rows open a panel rather than reading a value;
                  * RowState::action tags them OPEN so they never look like a
                  * measurement. The reader's lines come from a fetched
