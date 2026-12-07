@@ -91,6 +91,46 @@ static void start(host_storage *state, FakeRadio *radio, int pairing_seconds)
     at(host, 1001);
 }
 
+static void test_saved_controller(void)
+{
+    const unsigned char address[6] = {1, 2, 3, 4, 5, 6};
+    host_storage state;
+    FakeRadio radio;
+    host_t *host = &state.host;
+    start(&state, &radio, 60);
+    strcpy(host->db_path, "controllers.db");
+    host->pair_until = 0;
+    assert(!host_has_saved_bonds(host->db_path));
+    assert(db_save(host));
+    assert(!host_has_saved_bonds(host->db_path));
+    db_rec *bond = db_put(host, address);
+    assert(bond);
+    bond->vid = 0x054c;
+    bond->pid = 0x05c4;
+    assert(db_save(host));
+    assert(host_has_saved_bonds(host->db_path));
+
+    memset(host->db, 0, sizeof host->db);
+    db_load(host);
+    assert(host_paired_count(host) == 1);
+    unsigned char incoming[] = {0x04, 10, 1, 2, 3, 4, 5, 6, 8, 0x25, 0, 1};
+    on_event(host, incoming, sizeof incoming);
+    link_t *reconnect = link_by_addr(host, address);
+    assert(reconnect && reconnect->remote_pending == 2 && !reconnect->pairing);
+    const unsigned char complete[] = {0x03, 11, 0, 3, 0, 1, 2, 3, 4, 5, 6, 1, 0};
+    on_event(host, complete, sizeof complete);
+    assert(reconnect->connected);
+    const unsigned char rejected[] = {0x06, 3, 0x22, 3, 0};
+    on_event(host, rejected, sizeof rejected);
+    assert(radio.disconnects == 1 && db_find(host, address));
+    db_load(host);
+    assert(host_paired_count(host) == 1 && db_find(host, address));
+
+    assert(host_forget(host, address));
+    assert(!host_has_saved_bonds(host->db_path));
+    assert(remove(host->db_path) == 0);
+}
+
 int main(void)
 {
     ph_clock_hook = test_clock;
@@ -145,5 +185,6 @@ int main(void)
     at(host, timed_out);
     at(host, timed_out + T_INQUIRY_RETRY + 1);
     assert(radio.inquiries == 1 && host->links[0].ready && radio.disconnects == 0);
+    test_saved_controller();
     return 0;
 }

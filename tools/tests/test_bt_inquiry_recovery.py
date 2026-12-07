@@ -19,4 +19,4 @@ with tempfile.TemporaryDirectory(prefix="gc-inquiry-") as tmp:
         "-o", str(binary),
     ], check=True)
     subprocess.run([str(binary)], cwd=tmp, check=True)
-print("PASS Classic inquiry recovery, checked shutdown, and existing connection")
+print("PASS Bluetooth inquiry recovery and reconnection using a saved bond")

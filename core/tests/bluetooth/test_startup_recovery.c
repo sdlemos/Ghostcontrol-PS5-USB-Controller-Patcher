@@ -54,6 +54,13 @@ int host_pad_get_qualified(host_t *h, int slot, host_origin *origin, pad_info *i
 }
 int host_pairing_left(const host_t *host) { (void)host; return 0; }
 int host_paired_count(const host_t *host) { (void)host; return 0; }
+
+static int saved_bonds;
+int host_has_saved_bonds(const char *path)
+{
+    assert(!strcmp(path, "saved-test.db"));
+    return saved_bonds;
+}
 int host_paired_get(const host_t *host, int i, host_paired_info *out)
 {
     (void)host; (void)i; (void)out; return 0;
@@ -62,6 +69,14 @@ const char *host_release_blocker(host_t *host) { (void)host; return NULL; }
 
 int main(void)
 {
+    GcBt saved = {.lock = PTHREAD_MUTEX_INITIALIZER, .state = BT_STOPPED,
+                  .db_path = "saved-test.db"};
+    assert(!gc_bt_resume_saved(&saved) && !saved.enabled);
+    saved_bonds = 1;
+    assert(gc_bt_resume_saved(&saved) && saved.enabled && saved.state == BT_TRYING);
+    assert(!saved.req_pair_seconds && pairs == 0);
+    assert(pthread_mutex_destroy(&saved.lock) == 0);
+
     GcBt bt = {.lock = PTHREAD_MUTEX_INITIALIZER, .enabled = 1, .state = BT_TRYING};
     usb_open = 1;
     engine_try_open(&bt);

@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Wires the toolbox screens into GhosttoothAPI.
- * Setup reads the selected identified USB/BT source. Bluetooth stays off
- * until Pair, because
- * opening the host takes the console Bluetooth chip from the system stack.
+ * Setup reads the selected identified USB/BT source. At startup the Bluetooth
+ * host only listens if saved controllers exist and resume is enabled.
  * Update commands are not handled here.
  */
 #include "gc_service_features.h"
@@ -421,8 +420,14 @@ void gc_service_features_init(struct GcConfigStore *config)
     gc_service_inject_set_config(config);
     feat_bt = gc_bt_start_disabled(gc_service_inject_ops(), db);
     gc_service_inject_set_bt(feat_bt);
-    if (!feat_bt)
+    if (!feat_bt) {
         fprintf(stderr, "features: bluetooth engine did not start\n");
+    } else {
+        GcRuntimeConfig runtime;
+        if (config && gc_config_snapshot(config, &runtime, NULL) == 0 &&
+            runtime.bluetooth_resume_saved && gc_bt_resume_saved(feat_bt))
+            log_line("bluetooth: listening for saved controllers");
+    }
     if (gc_connection_notices_start(vpad_startup_tcp_error()) != 0)
         log_line("native banners: notification worker did not start");
 }
@@ -1323,16 +1328,34 @@ static int bluetooth_status(char *out, size_t cap)
     return gc_bluetooth_format_status(&status, out, cap);
 }
 
+static int bluetooth_save_resume(int enabled)
+{
+    GcRuntimeConfig runtime;
+    if (!feat_config || gc_config_snapshot(feat_config, &runtime, NULL) != 0)
+        return 0;
+    if (runtime.bluetooth_resume_saved == enabled)
+        return 1;
+    char error[160] = "";
+    runtime.bluetooth_resume_saved = enabled;
+    if (gc_config_save_runtime(feat_config, &runtime, error, sizeof(error)) == 0)
+        return 1;
+    log_line("bluetooth: could not save startup preference: %s", error);
+    return 0;
+}
+
 static int bluetooth_command(const char *cmd, const char *arg, char *out, size_t cap)
 {
     int ok = -1;
+    int resume = -1;
     if (!feat_bt) return fail("bluetooth_control_unavailable", NULL, out, cap);
     if (!strcmp(cmd, "BLUETOOTH_PAIR")) {
         gc_bt_set_enabled(feat_bt, 1);
         ok = gc_bt_pair(feat_bt, 60);
+        resume = 1;
     } else if (!strcmp(cmd, "BLUETOOTH_RETRY")) {
         gc_bt_set_enabled(feat_bt, 1);
         ok = gc_bt_retry(feat_bt);
+        resume = 1;
     } else if (!strcmp(cmd, "BLUETOOTH_FORGET")) {
         char canonical[18];
         if (gc_bluetooth_canonical_address(arg, canonical))
@@ -1341,12 +1364,16 @@ static int bluetooth_command(const char *cmd, const char *arg, char *out, size_t
     } else if (!strcmp(cmd, "BLUETOOTH_STOP")) {
         gc_bt_set_enabled(feat_bt, 0);
         ok = 0;
+        resume = 0;
     } else {
         return fail("unknown_bluetooth_command", NULL, out, cap);
     }
     if (ok) return fail("bluetooth_control_unavailable", NULL, out, cap);
     {
         struct json_object *o = json_object_new_object();
+        if (resume >= 0)
+            json_object_object_add(o, "resume_preference_saved",
+                                   json_object_new_boolean(bluetooth_save_resume(resume)));
         json_object_object_add(o, "ok", json_object_new_boolean(1));
         json_object_object_add(o, "command", json_object_new_string(cmd));
         json_object_object_add(o, "accepted", json_object_new_boolean(1));

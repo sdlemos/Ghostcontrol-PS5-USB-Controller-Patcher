@@ -43,6 +43,7 @@ typedef struct {
     int daemon_mode;
     int auto_restart;
     int wireless_ds4;
+    int bluetooth_resume_saved;
     int ghostpad_enabled;
     uint16_t ghostpad_port;
     unsigned ghostpad_stale_ms;

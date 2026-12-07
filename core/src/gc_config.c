@@ -53,6 +53,7 @@ static const char k_default_runtime[] =
     "daemon_mode=true\n"
     "auto_restart=true\n"
     "wireless_ds4=true\n"
+    "bluetooth_resume_saved=true\n"
     "health_interval_ms=1000\n"
     "disconnect_restart_ms=3000\n"
     "input_stale_release_ms=400\n"
@@ -535,6 +536,7 @@ runtime_defaults(GcRuntimeConfig *runtime)
     runtime->daemon_mode = 1;
     runtime->auto_restart = 1;
     runtime->wireless_ds4 = 1;
+    runtime->bluetooth_resume_saved = 1;
     runtime->ghostpad_enabled = 0;
     runtime->ghostpad_port = 6967;
     runtime->ghostpad_stale_ms = 250;
@@ -628,6 +630,8 @@ runtime_entry(void *context, const char *section, const char *key,
             return parse_bool(value, &runtime->auto_restart);
         if (strcasecmp(key, "wireless_ds4") == 0)
             return parse_bool(value, &runtime->wireless_ds4);
+        if (strcasecmp(key, "bluetooth_resume_saved") == 0)
+            return parse_bool(value, &runtime->bluetooth_resume_saved);
         if (strcasecmp(key, "health_interval_ms") == 0)
             return parse_unsigned(value, 250, 60000,
                                   &runtime->health_interval_ms);
@@ -1198,6 +1202,7 @@ serialize_runtime(const GcRuntimeConfig *runtime, char *output,
         !memchr(runtime->settings_entry_owner, 0, sizeof(runtime->settings_entry_owner)) ||
         runtime->schema != GC_CONFIG_SCHEMA ||
         (runtime->wireless_ds4 != 0 && runtime->wireless_ds4 != 1) ||
+        (runtime->bluetooth_resume_saved != 0 && runtime->bluetooth_resume_saved != 1) ||
         (runtime->ghostpad_enabled != 0 && runtime->ghostpad_enabled != 1) ||
         runtime->ghostpad_port < 1024 || runtime->ghostpad_stale_ms < 50 ||
         runtime->ghostpad_stale_ms > 5000 ||
@@ -1225,6 +1230,7 @@ serialize_runtime(const GcRuntimeConfig *runtime, char *output,
         "daemon_mode=%s\n"
         "auto_restart=%s\n"
         "wireless_ds4=%s\n"
+        "bluetooth_resume_saved=%s\n"
         "health_interval_ms=%u\n"
         "disconnect_restart_ms=%u\n"
         "input_stale_release_ms=%u\n\n"
@@ -1256,6 +1262,7 @@ serialize_runtime(const GcRuntimeConfig *runtime, char *output,
         runtime->daemon_mode ? "true" : "false",
         runtime->auto_restart ? "true" : "false",
         runtime->wireless_ds4 ? "true" : "false",
+        runtime->bluetooth_resume_saved ? "true" : "false",
         runtime->health_interval_ms, runtime->disconnect_restart_ms,
         runtime->input_stale_release_ms,
         runtime->ghostpad_enabled ? "true" : "false",

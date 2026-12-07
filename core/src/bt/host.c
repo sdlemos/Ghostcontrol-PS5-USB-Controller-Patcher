@@ -3,11 +3,13 @@
 #include "util.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static const pad_output k_player_colours[HOST_MAX_PADS] = {
     { 0, 0, 0x00, 0x00, 0x40, 1 },      /* blue */
@@ -335,6 +337,21 @@ static void db_load(host_t *h)
     }
     fclose(f);
     log_line("store: %d paired pad(s)", h->ndb);
+}
+
+int host_has_saved_bonds(const char *path)
+{
+    if (!path || !*path) return 0;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return 0;
+    struct stat st;
+    unsigned char magic[8];
+    int saved = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                st.st_size >= (off_t)(sizeof magic + DB_REC) &&
+                read(fd, magic, sizeof magic) == (ssize_t)sizeof magic &&
+                memcmp(magic, DB_MAGIC, sizeof magic) == 0;
+    close(fd);
+    return saved;
 }
 
 db_rec *db_put(host_t *h, const unsigned char *addr)
@@ -1532,7 +1549,8 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
             break;
         }
         log_line("pad %s: authentication failed (status %#04x)", addr_str(l->addr), ev[2]);
-        if (!l->pairing) db_forget(h, l->addr);     /* the pad lost its key */
+        /* Disconnect the unauthenticated link. The saved bond remains
+         * available for another attempt or explicit replacement in Pair. */
         link_disconnect(h, l, "authentication failed");
         break;
 

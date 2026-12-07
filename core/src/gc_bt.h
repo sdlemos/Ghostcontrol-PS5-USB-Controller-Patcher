@@ -140,6 +140,8 @@ int gc_bt_stop_checked(GcBt *bt);
 /* Turns the radio on or off. Off closes the host and leaves the chip to the
  * system. */
 void  gc_bt_set_enabled(GcBt *bt, int enabled);
+/* Starts listening for saved controllers without opening a pairing window. */
+int   gc_bt_resume_saved(GcBt *bt);
 
 /* Opens a pairing window for `seconds`. Returns 0 if accepted. */
 int   gc_bt_pair(GcBt *bt, int seconds);

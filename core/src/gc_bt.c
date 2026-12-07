@@ -716,6 +716,14 @@ void gc_bt_set_enabled(GcBt *bt, int enabled)
     pthread_mutex_unlock(&bt->lock);
 }
 
+int gc_bt_resume_saved(GcBt *bt)
+{
+    if (!bt || atomic_load(&bt->stop) || !host_has_saved_bonds(bt->db_path))
+        return 0;
+    gc_bt_set_enabled(bt, 1);
+    return 1;
+}
+
 int gc_bt_pair(GcBt *bt, int seconds)
 {
     if (!bt || atomic_load(&bt->stop)) return -1;

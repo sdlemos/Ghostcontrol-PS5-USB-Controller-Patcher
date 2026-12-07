@@ -69,6 +69,8 @@ int  host_set_output(host_t *h, int slot, const pad_output *out);
 
 int  host_connected(const host_t *h, int slot);
 int  host_paired_count(const host_t *h);
+/* Checks whether the saved store contains a record without opening the radio. */
+int  host_has_saved_bonds(const char *path);
 
 /* The controller went away (rest mode): close and open again. */
 int  host_transport_lost(const host_t *h);
