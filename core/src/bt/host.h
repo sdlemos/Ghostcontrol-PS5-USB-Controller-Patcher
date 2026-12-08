@@ -82,6 +82,7 @@ typedef struct {
     uint16_t vid, pid;
     int le;                     /* Bluetooth LE */
     int connected;
+    GcBtPreference preference;
 } host_paired_info;
 
 /* Seconds left in the pairing window, 0 if not pairing. */
@@ -89,6 +90,12 @@ int  host_pairing_left(const host_t *h);
 
 /* The i-th paired pad (0 <= i < host_paired_count). Returns 0 past the end. */
 int  host_paired_get(const host_t *h, int i, host_paired_info *out);
+int  host_saved_list(const char *path, host_paired_info *out, int capacity);
+int  host_saved_update(const char *path, const unsigned char addr[6],
+                       const GcBtPreference *preference, unsigned fields);
+int  host_set_preference(host_t *h, const unsigned char addr[6],
+                         const GcBtPreference *preference, unsigned fields);
+int  host_disconnect(host_t *h, const unsigned char addr[6]);
 
 /* A connected, ready pad's identity and latest state. Returns 0 if none. */
 int  host_pad_get(const host_t *h, int slot, pad_info *info, pad_state *st);

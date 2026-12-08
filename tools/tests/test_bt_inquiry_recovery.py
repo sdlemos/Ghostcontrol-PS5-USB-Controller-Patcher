@@ -13,6 +13,7 @@ with tempfile.TemporaryDirectory(prefix="gc-inquiry-") as tmp:
     subprocess.run(compiler + [
         "-std=c11", "-D_DEFAULT_SOURCE", "-Wall", "-Wextra",
         "-pthread", "-I", str(sources), str(test),
+        str(sources.parent / "gc_bluetooth.c"),
         *(str(sources / f"{name}.c") for name in (
             "util", "le", "profiles", "generic", "crc32", "smp_crypto"
         )),

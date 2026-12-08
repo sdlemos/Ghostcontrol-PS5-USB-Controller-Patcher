@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -133,4 +134,32 @@ gc_open_private_regular(const char *path, int flags, int create)
     (void)close(fd);
     errno = saved;
     return -1;
+}
+
+int gc_replace_private_regular(const char *path, const void *data, size_t size)
+{
+    char temp[1024];
+    if (!path || path[0] != '/' || (!data && size)) { errno = EINVAL; return -1; }
+    int length = snprintf(temp, sizeof temp, "%s.XXXXXX", path);
+    if (length < 0 || (size_t)length >= sizeof temp) { errno = ENAMETOOLONG; return -1; }
+    int fd = mkstemp(temp);
+    if (fd < 0) return -1;
+    const unsigned char *bytes = data;
+    int saved = 0;
+    while (size) {
+        ssize_t n = write(fd, bytes, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { saved = n == 0 ? EIO : errno; break; }
+        bytes += n;
+        size -= (size_t)n;
+    }
+    if (!saved && fsync(fd) != 0) saved = errno;
+    if (close(fd) != 0 && !saved) saved = errno;
+    if (!saved && rename(temp, path) != 0) saved = errno;
+    if (saved) {
+        (void)unlink(temp);
+        errno = saved;
+        return -1;
+    }
+    return 0;
 }

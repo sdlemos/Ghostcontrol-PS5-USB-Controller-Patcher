@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Console-only command surface for GhosttoothAPI. Not linked into host tests.
- * No SystemService, no process attach, no update execution.
+ * Reads the active game title for controller output rules. No process attach.
  */
 #pragma once
 #include "gc_types.h"
@@ -28,6 +28,7 @@ void gc_service_features_tick(uint64_t now_ms);
 int gc_service_features_command(const char *cmd, const char *arg,
                                 char *out, size_t cap);
 void gc_service_features_slot(struct json_object *slots, struct json_object *checks);
+void gc_service_features_extensions(struct json_object *out);
 /* 1 when the last pad sample included motion. */
 int gc_service_features_motion(float gyro[3], float accel[3]);
 

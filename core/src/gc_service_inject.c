@@ -4,6 +4,8 @@
  * added. It does not attach to another process.
  */
 #include "gc_service_inject.h"
+#include "gc_service_handoff.h"
+#include "gc_stick_calibration.h"
 #include "gc_service_session_private.h"
 #include "gc_service_features.h"
 #include <stdatomic.h>
@@ -129,6 +131,14 @@ static GcHidLayout source_hid_layout[HOST_MAX_PADS];
 static GcHidState source_hid_values[HOST_MAX_PADS];
 static int output_allowed[HOST_MAX_PADS];
 static int backend_added[HOST_MAX_PADS];
+static uint64_t sample_sequence[HOST_MAX_PADS];
+static GcHandoffRoute handoff_routes[HOST_MAX_PADS];
+static struct {
+    GcHandoffEndpoint from, to;
+    int standby_only;
+} handoff_request;
+static const char *handoff_error;
+static int output_paused;
 
 /* Source transitions serialize with backend add/update, not with IPC readers.
  * Recursive only for same-thread source callbacks from a bounded backend call.
@@ -176,8 +186,72 @@ static void source_snapshot_unlock(void)
     if (pthread_mutex_unlock(&inject_mu) != 0) abort();
     source_dispatch_unlock();
 }
+
+/* Caller holds the source fence. A physical slot can be reused by a different
+ * connection, except while the virtual slot itself remains reserved. */
+static int handoff_for_source(int slot)
+{
+    uint64_t generation = source_info[slot].connection_generation;
+    if (!generation) return -1;
+    for (int anchor = 0; anchor < HOST_MAX_PADS; ++anchor) {
+        GcHandoffRoute *route = &handoff_routes[anchor];
+        if (!route->source[0].generation) continue;
+        for (int i = 0; i < 2; ++i)
+            if (route->source[i].slot == slot && route->source[i].generation == generation)
+                return anchor;
+    }
+    return handoff_routes[slot].source[0].generation ? slot : -1;
+}
+
+static int handoff_owns_anchor(int slot)
+{
+    return handoff_routes[slot].source[0].generation != 0;
+}
+
+static void restore_independent_source(GcHandoffEndpoint source, int anchor)
+{
+    int slot = source.slot;
+    if (source.generation && source_info[slot].connected &&
+        source_info[slot].connection_generation == source.generation) {
+        want_add[slot] = output_allowed[slot] && (slot == anchor || !backend_added[slot]);
+        add_retry_at[slot] = 0;
+    }
+}
+
+static void retire_handoff(int anchor)
+{
+    GcHandoffRoute route = handoff_routes[anchor];
+    handoff_routes[anchor] = (GcHandoffRoute){0};
+    GcHandoffEndpoint active = route.source[route.active];
+    if (source_info[active.slot].connection_generation == active.generation)
+        slot_live[active.slot] = 0;
+    slot_live[anchor] = 0;
+    retirement_pending[anchor] = backend_added[anchor];
+    for (int i = 0; i < 2; ++i) restore_independent_source(route.source[i], anchor);
+    restore_independent_source((GcHandoffEndpoint){anchor, source_info[anchor].connection_generation}, anchor);
+}
+
+/* The caller owns the policy lease and snapshot. */
+static int source_output_admitted(int slot, GcConfigStore *config, uint64_t generation)
+{
+    if (inject_config != config || !inject_ready || retirement_pending[slot] ||
+        !output_allowed[slot] || policy_generation[slot] != generation ||
+        !source_info[slot].connected || source_info[slot].output_type != GC_CONTROLLER_OUTPUT_DS5 ||
+        (!bt_owned[slot] && !usb_owned[slot]) || want_remove[slot] ||
+        atomic_load_explicit(&source_fault, memory_order_acquire)) return 0;
+    if (config && source_info[slot].binding.identity.state == GC_INSTANCE_STABLE) {
+        GcControllerResolution resolved;
+        if (gc_config_resolve_controller(config, &source_info[slot].binding, &resolved) != 0 ||
+            (resolved.kind == GC_RESOLVE_INSTANCE &&
+             gc_config_instance_check_held(config, GC_INSTANCE_REQUIRE_LIVE, NULL, 0) != 0)) return 0;
+    }
+    return 1;
+}
+
+enum { DISPATCH_ADD, DISPATCH_INPUT, DISPATCH_NEUTRAL };
+
 static int begin_dispatch(int slot, GcConfigStore *config, uint64_t generation,
-                          uint64_t epoch, int needs_input)
+                          uint64_t epoch, int operation)
 {
     if (atomic_load_explicit(&source_fault, memory_order_acquire)) return 0;
     if (config && gc_config_policy_acquire(config, generation) != 0) return 0;
@@ -186,18 +260,9 @@ static int begin_dispatch(int slot, GcConfigStore *config, uint64_t generation,
         return 0;
     }
     source_snapshot_lock();
-    int allowed = inject_config == config && inject_ready &&
-        !retirement_pending[slot] && output_allowed[slot] && policy_generation[slot] == generation &&
-        slot_epoch[slot] == epoch && source_info[slot].connected &&
-        source_info[slot].output_type == GC_CONTROLLER_OUTPUT_DS5 &&
-        (bt_owned[slot] || usb_owned[slot]) && !want_remove[slot] &&
-        (!needs_input || last_valid[slot]);
-    if (allowed && config && source_info[slot].binding.identity.state == GC_INSTANCE_STABLE) {
-        GcControllerResolution resolved;
-        if (gc_config_resolve_controller(config, &source_info[slot].binding, &resolved) != 0 ||
-            (resolved.kind == GC_RESOLVE_INSTANCE &&
-             gc_config_instance_check_held(config, GC_INSTANCE_REQUIRE_LIVE, NULL, 0) != 0)) allowed = 0;
-    }
+    int allowed = source_output_admitted(slot, config, generation) && slot_epoch[slot] == epoch &&
+        (operation != DISPATCH_INPUT || last_valid[slot]) &&
+        (operation != DISPATCH_ADD || (!handoff_owns_anchor(slot) && handoff_for_source(slot) < 0));
     source_snapshot_unlock();
     if (!allowed) {
         source_dispatch_unlock();
@@ -484,6 +549,7 @@ static void remember(int slot, const pad_state *st, uint16_t vid, uint16_t pid)
     if (slot < 0 || slot >= HOST_MAX_PADS || !st) return;
     source_snapshot_lock();
     last_state[slot] = *st;
+    ++sample_sequence[slot];
     last_valid[slot] = binding_observed[slot] = 1;
     if (vid) slot_vid[slot] = vid;
     if (pid) slot_pid[slot] = pid;
@@ -494,10 +560,12 @@ static void remember(int slot, const pad_state *st, uint16_t vid, uint16_t pid)
 static int available_slot(int preferred)
 {
     if (preferred >= 0 && preferred < HOST_MAX_PADS &&
-        !bt_owned[preferred] && !usb_owned[preferred] && !want_remove[preferred])
+        !bt_owned[preferred] && !usb_owned[preferred] && !want_remove[preferred] &&
+        !retirement_pending[preferred] && !handoff_owns_anchor(preferred))
         return preferred;
     for (int slot = 0; slot < HOST_MAX_PADS; ++slot)
-        if (!bt_owned[slot] && !usb_owned[slot] && !want_remove[slot]) return slot;
+        if (!bt_owned[slot] && !usb_owned[slot] && !want_remove[slot] &&
+            !retirement_pending[slot] && !handoff_owns_anchor(slot)) return slot;
     return -1;
 }
 
@@ -548,6 +616,8 @@ static void describe_output(int slot)
 /* Transition-fenced retirement preserves inventory, never cached input. */
 static void retire_samples(int slot)
 {
+    int anchor = handoff_for_source(slot);
+    if (anchor >= 0) retire_handoff(anchor);
     binding_observed[slot] = 0;
     memset(&last_state[slot], 0, sizeof last_state[slot]);
     memset(&queued[slot], 0, sizeof queued[slot]);
@@ -602,6 +672,10 @@ static void retire_bt(int source)
     memset(&bt_active[source], 0, sizeof bt_active[source]);
     if (slot < 0) return;
     ++slot_epoch[slot]; want_remove[slot] = 1; want_add[slot] = 0;
+    if (handoff_owns_anchor(slot)) {
+        want_remove[slot] = bt_owned[slot] = 0;
+        bt_source[slot] = -1;
+    }
     queued_valid[slot] = last_valid[slot] = slot_live[slot] = 0;
     memset(&queued[slot], 0, sizeof queued[slot]);
     memset(&last_state[slot], 0, sizeof last_state[slot]);
@@ -667,6 +741,7 @@ static int on_ready(void *ud, int source, const GcBtOrigin *origin, const GcBtCo
     snprintf(info->name, sizeof info->name, "%s", controller->profile);
     snprintf(info->transport, sizeof info->transport, "bluetooth");
     info->vid = controller->vid; info->pid = controller->pid;
+    info->preference = controller->preference;
     info->slot = slot; info->connected = 1;
     binding_common(slot, controller->instance_transport, occurrence);
     unsigned nonzero = 0, nonff = 0;
@@ -717,6 +792,7 @@ static void on_state(void *ud, int slot, const GcBtOrigin *origin, const GcBtPad
         queued[slot] = st;
         queued_valid[slot] = 1;
         last_state[slot] = st;
+        ++sample_sequence[slot];
         last_valid[slot] = binding_observed[slot] = 1;
         source_info[slot].input_available = 1;
     }
@@ -786,6 +862,11 @@ static void clear_source_cache(void)
     memset(backend_added, 0, sizeof backend_added);
     memset(retirement_pending, 0, sizeof retirement_pending);
     memset(policy_revoked, 0, sizeof policy_revoked);
+    memset(handoff_routes, 0, sizeof handoff_routes);
+    memset(sample_sequence, 0, sizeof sample_sequence);
+    handoff_request.from.generation = 0;
+    handoff_error = NULL;
+    output_paused = 0;
     for (int slot = 0; slot < HOST_MAX_PADS; ++slot) clear_sample(slot);
     for (int i = 0; i < GC_BT_MAX_PADS; ++i) bt_map[i] = -1;
     for (int i = 0; i < HOST_MAX_PADS; ++i) bt_source[i] = -1;
@@ -890,7 +971,7 @@ static void apply_bt(long now)
               !vpad_add_is_quarantined(slot);
         source_snapshot_unlock();
         if (add && begin_dispatch(slot, config, generation, epoch, 0)) {
-            int accepted = vpad_add(slot);
+            int accepted = vpad_add_preferred(slot, source_info[slot].preference.user_id);
             source_snapshot_lock();
             if (epoch == slot_epoch[slot] && !want_remove[slot]) {
                 if (accepted) {
@@ -947,7 +1028,8 @@ static void refresh_policy(void)
     for (int slot = 0; slot < HOST_MAX_PADS; ++slot) {
         if (!source_dispatch_lock()) continue;
         source_snapshot_lock();
-        int remove = backend_added[slot] && !output_allowed[slot] && !want_remove[slot];
+        int remove = backend_added[slot] && !output_allowed[slot] && !want_remove[slot] &&
+                     !handoff_owns_anchor(slot) && !retirement_pending[slot];
         if (remove) backend_added[slot] = 0;
         source_snapshot_unlock();
         if (remove && inject_ready) vpad_remove(slot);
@@ -973,6 +1055,111 @@ static void remap_state(int slot, const GcProfile *profile, pad_state *state)
     state->lx = pad.leftStick.x; state->ly = pad.leftStick.y;
     state->rx = pad.rightStick.x; state->ry = pad.rightStick.y;
     state->l2 = pad.analogButtons.l2; state->r2 = pad.analogButtons.r2;
+}
+
+static int virtual_slot_for_source(int slot)
+{
+    int anchor = handoff_for_source(slot);
+    if (anchor < 0) return slot;
+    GcHandoffRoute *route = &handoff_routes[anchor];
+    return route->source[route->active].slot == slot ? anchor : -1;
+}
+
+static GcHandoffSample handoff_sample(int slot)
+{
+    if (!source_info[slot].connected || want_remove[slot] ||
+        (!usb_owned[slot] && !bt_owned[slot])) return (GcHandoffSample){0};
+    return (GcHandoffSample){ .generation = source_info[slot].connection_generation,
+        .sequence = sample_sequence[slot], .ready = last_valid[slot] && output_allowed[slot] &&
+            !retirement_pending[slot] };
+}
+
+static const char *handoff_pair_error(GcHandoffEndpoint from, GcHandoffEndpoint to)
+{
+    GcHandoffSample current = handoff_sample(from.slot);
+    GcHandoffSample candidate = handoff_sample(to.slot);
+    if (current.generation != from.generation || candidate.generation != to.generation)
+        return "handoff_source_changed";
+    if (!current.ready || !candidate.ready) return "handoff_input_unavailable";
+    int anchor = virtual_slot_for_source(from.slot);
+    if (anchor < 0 || !slot_live[from.slot]) return "handoff_active_output_unavailable";
+    int target_anchor = handoff_for_source(to.slot);
+    if (target_anchor >= 0 && target_anchor != anchor) return "handoff_target_in_use";
+    return NULL;
+}
+
+/* Called under the source fence and current config lease, with only resident
+ * code able to touch a virtual device. Never retire an unresolved device. */
+static const char *apply_handoff(GcConfigStore *config, uint64_t generation)
+{
+    GcHandoffEndpoint from = handoff_request.from;
+    GcHandoffEndpoint to = handoff_request.to;
+    const char *error = handoff_pair_error(from, to);
+    int anchor = virtual_slot_for_source(from.slot);
+    if (error) return error;
+    if (!source_output_admitted(from.slot, config, generation) ||
+        !source_output_admitted(to.slot, config, generation) || !vpad_live(anchor))
+        return "handoff_active_output_unavailable";
+    if (to.slot != anchor && !vpad_slot_unused(to.slot)) {
+        if (!backend_added[to.slot] || !vpad_live(to.slot)) return "handoff_target_output_pending";
+        /* Release any held buttons on the duplicate before deleting it. */
+        pad_state neutral;
+        pad_state_reset(&neutral);
+        source_snapshot_unlock();
+        vpad_update(to.slot, &neutral);
+        vpad_remove(to.slot);
+        source_snapshot_lock();
+        if (source_info[to.slot].connection_generation == to.generation)
+            slot_live[to.slot] = 0;
+        if (!vpad_slot_unused(to.slot)) return "handoff_target_output_unreleased";
+        backend_added[to.slot] = 0;
+        error = handoff_pair_error(from, to);
+        if (error || !source_output_admitted(to.slot, config, generation) ||
+            !source_output_admitted(from.slot, config, generation)) {
+            restore_independent_source(to, anchor);
+            return error ? error : "handoff_source_changed";
+        }
+    }
+    GcHandoffRoute previous = handoff_routes[anchor];
+    GcHandoffEndpoint old_standby = previous.source[1 - previous.active];
+    if (old_standby.slot != anchor && old_standby.generation != to.generation)
+        restore_independent_source(old_standby, anchor);
+    GcHandoffRoute *route = &handoff_routes[anchor];
+    gc_handoff_start(route, from, to, sample_sequence[to.slot], handoff_request.standby_only);
+    if (previous.virtual_generation) route->virtual_generation = previous.virtual_generation;
+    if (handoff_request.standby_only && previous.source[0].generation) {
+        route->neutral_pending = previous.neutral_pending;
+        route->fresh_pending = previous.fresh_pending;
+        route->sample_floor = previous.sample_floor;
+    }
+    int standby = route->source[1 - route->active].slot;
+    if (to.slot != anchor) backend_added[to.slot] = 0;
+    want_add[from.slot] = want_add[to.slot] = slot_live[standby] = 0;
+    slot_live[route->source[route->active].slot] = 1;
+    return NULL;
+}
+
+static void apply_handoff_request(void)
+{
+    source_snapshot_lock();
+    int pending = handoff_request.from.generation != 0;
+    GcConfigStore *config = inject_config;
+    source_snapshot_unlock();
+    if (!pending) return;
+    uint64_t generation = config ? gc_config_generation(config) : 0;
+    int leased = !config || gc_config_policy_acquire(config, generation) == 0;
+    if (!source_dispatch_lock()) {
+        if (leased && config) gc_config_policy_release(config);
+        return;
+    }
+    source_snapshot_lock();
+    if (handoff_request.from.generation) {
+        handoff_error = leased ? apply_handoff(config, generation) : "handoff_policy_unavailable";
+        handoff_request.from.generation = 0;
+    }
+    source_snapshot_unlock();
+    source_dispatch_unlock();
+    if (leased && config) gc_config_policy_release(config);
 }
 
 /* PR34 4fcb1fb is opt-in: prevent duplicate native-DS4 output while #29
@@ -1011,37 +1198,73 @@ static void feed_source_rumble(GcBt *bt, int source, int slot,
 
 static void push_sources(void)
 {
-    for (int slot = 0; slot < HOST_MAX_PADS; ++slot) {
+    for (int anchor = 0; anchor < HOST_MAX_PADS; ++anchor) {
         pad_state state;
         uint64_t epoch;
-        int active, valid, live;
         source_snapshot_lock();
-        active = inject_ready && output_allowed[slot] &&
+        int slot = anchor;
+        int handoff_neutral = 0;
+        if (handoff_owns_anchor(anchor)) {
+            GcHandoffRoute *route = &handoff_routes[anchor];
+            GcHandoffSample samples[2] = {
+                handoff_sample(route->source[0].slot), handoff_sample(route->source[1].slot),
+            };
+            GcHandoffOutput output = gc_handoff_step(route, samples);
+            if (output == GC_HANDOFF_REMOVE) {
+                retire_handoff(anchor);
+                source_snapshot_unlock();
+                continue;
+            }
+            slot = route->source[route->active].slot;
+            handoff_neutral = output == GC_HANDOFF_NEUTRAL;
+        } else if (handoff_for_source(slot) >= 0 || retirement_pending[slot]) {
+            source_snapshot_unlock();
+            continue;
+        }
+        int active = inject_ready && output_allowed[slot] &&
                  (bt_owned[slot] || usb_owned[slot]) && !want_remove[slot];
-        valid = last_valid[slot];
+        int valid = last_valid[slot];
+        const int neutral_requested = handoff_neutral || output_paused;
         state = last_state[slot];
         epoch = slot_epoch[slot];
         GcConfigStore *config = inject_config;
         GcControllerResolution resolved = {0};
-        int result = config ? gc_config_resolve_controller(config, &source_info[slot].binding, &resolved) : 0;
+        int result = config ? gc_config_resolve_controller_preferred(config, &source_info[slot].binding,
+            source_info[slot].preference.profile_id, &resolved) : 0;
         uint64_t generation = resolved.generation;
         if (result || (config && generation != policy_generation[slot]) ||
             (resolved.kind != GC_RESOLVE_NONE && resolved.kind != GC_RESOLVE_MODEL && resolved.kind != GC_RESOLVE_INSTANCE)) active = 0;
-        if (resolved.has_profile) remap_state(slot, &resolved.profile, &state);
+        if (active && valid && !neutral_requested) {
+            uint8_t sticks[4] = {state.lx, state.ly, state.rx, state.ry};
+            gc_stick_calibration_apply_saved(&source_info[slot].binding, sticks);
+            state.lx = sticks[0]; state.ly = sticks[1];
+            state.rx = sticks[2]; state.ry = sticks[3];
+            if (resolved.has_profile) remap_state(slot, &resolved.profile, &state);
+        }
         source_snapshot_unlock();
-        live = active && vpad_live(slot);
-        if (live && valid) {
+        int live = active && vpad_live(anchor);
+        if (live && (valid || neutral_requested)) {
             /* Probe first; exclude store commits only across bounded dispatch.
              * Backend operations must not mutate/join writers on this store. */
-            if (begin_dispatch(slot, config, generation, epoch, 1)) {
-                vpad_update(slot, &state);
+            if (begin_dispatch(slot, config, generation, epoch,
+                               neutral_requested ? DISPATCH_NEUTRAL : DISPATCH_INPUT)) {
+                source_snapshot_lock();
+                int routed_here = virtual_slot_for_source(slot) == anchor && !retirement_pending[anchor];
+                const int neutral_now = handoff_neutral || output_paused;
+                source_snapshot_unlock();
+                if (neutral_now) pad_state_reset(&state);
+                /* If pause lifted, wait for a pass authorized to send real input. */
+                const int submitted = routed_here && (neutral_now || !neutral_requested) &&
+                    vpad_update(anchor, &state);
+                if (submitted && handoff_neutral && handoff_owns_anchor(anchor))
+                    gc_handoff_neutral_sent(&handoff_routes[anchor]);
                 end_dispatch(config);
-                live = vpad_live(slot);
+                live = routed_here && vpad_live(anchor);
                 if (config && gc_config_generation(config) != generation) live = 0;
             } else live = 0;
         }
         source_snapshot_lock();
-        if (epoch == slot_epoch[slot] && !want_remove[slot]) {
+        if (epoch == slot_epoch[slot] && !want_remove[slot] && virtual_slot_for_source(slot) == anchor) {
             slot_live[slot] = live;
             source_info[slot].virtual_live = live;
             source_info[slot].input_available = last_valid[slot];
@@ -1062,7 +1285,7 @@ static void push_sources(void)
         for (int source = 0; source < GC_BT_MAX_PADS; ++source) {
             int slot = bt_map[source];
 #if GC_VPAD_RUMBLE_READBACK
-            source_slots[source] = slot;
+            source_slots[source] = slot >= 0 ? virtual_slot_for_source(slot) : -1;
 #endif
             virtual_live[source] = slot >= 0 && slot_live[slot];
             origins[source] = bt_active[source];
@@ -1685,13 +1908,14 @@ static void usb_close_feed(UsbFeed *feed)
         log_line("gh5 precision: cached layout invalidated on feed retirement path=%s", feed->path);
     if (feed->slot >= 0) {
         source_snapshot_lock();
+        int retain_backend = handoff_owns_anchor(feed->slot);
         ++slot_epoch[feed->slot];
         last_valid[feed->slot] = slot_live[feed->slot] = 0;
         slot_vid[feed->slot] = slot_pid[feed->slot] = 0;
         clear_sample(feed->slot);
-        backend_added[feed->slot] = 0;
+        if (!retain_backend) backend_added[feed->slot] = 0;
         source_snapshot_unlock();
-        if (inject_ready) vpad_remove(feed->slot);
+        if (inject_ready && !retain_backend) vpad_remove(feed->slot);
         source_snapshot_lock();
         usb_owned[feed->slot] = 0;
         source_snapshot_unlock();
@@ -2250,6 +2474,7 @@ void gc_service_inject_tick(long now)
         }
     }
     refresh_policy();
+    apply_handoff_request();
     push_sources();
 }
 
@@ -2330,11 +2555,68 @@ size_t gc_service_inject_sources(GcServiceSource *out, size_t capacity)
             out[count] = source_info[slot];
             out[count].input_available = last_valid[slot];
             out[count].virtual_live = slot_live[slot];
+            out[count].virtual_slot = virtual_slot_for_source(slot);
+            const int anchor = out[count].virtual_slot;
+            if (anchor >= 0) out[count].virtual_connection_generation = handoff_owns_anchor(anchor) ?
+                handoff_routes[anchor].virtual_generation : out[count].connection_generation;
+            out[count].handoff_standby = out[count].virtual_slot < 0;
+            if (out[count].handoff_standby && output_allowed[slot])
+                snprintf(out[count].output_error, sizeof out[count].output_error, "handoff_standby");
         }
         ++count;
     }
     source_snapshot_unlock();
     return out ? (count < capacity ? count : capacity) : count;
+}
+
+static int handoff_request_slot(const char *path, uint64_t generation)
+{
+    for (int slot = 0; slot < HOST_MAX_PADS; ++slot)
+        if (handoff_sample(slot).generation == generation && !strcmp(source_info[slot].path, path))
+            return slot;
+    return -1;
+}
+
+const char *gc_service_inject_handoff(const char *session, const char *from_path,
+    uint64_t from_generation, const char *to_path, uint64_t to_generation,
+    int standby_only)
+{
+    if (!session || !from_path || !to_path || !from_generation || !to_generation ||
+        from_generation == to_generation) return "handoff_invalid_pair";
+    source_snapshot_lock();
+    const char *error = NULL;
+    if (!sources_active || !session_ready || strcmp(session, process_session))
+        error = "handoff_session_changed";
+    else if (handoff_request.from.generation) error = "handoff_request_pending";
+    else {
+        GcHandoffEndpoint from = {handoff_request_slot(from_path, from_generation), from_generation};
+        GcHandoffEndpoint to = {handoff_request_slot(to_path, to_generation), to_generation};
+        error = from.slot < 0 || to.slot < 0 ? "handoff_source_changed" : handoff_pair_error(from, to);
+        if (!error) {
+            handoff_request.from = from;
+            handoff_request.to = to;
+            handoff_request.standby_only = !!standby_only;
+            handoff_error = NULL;
+        }
+    }
+    source_snapshot_unlock();
+    return error;
+}
+
+int gc_service_inject_handoff_status(const char **error)
+{
+    source_snapshot_lock();
+    int pending = handoff_request.from.generation != 0;
+    if (error) *error = handoff_error;
+    source_snapshot_unlock();
+    return pending;
+}
+
+void gc_service_inject_set_paused(int paused)
+{
+    source_snapshot_lock();
+    output_paused = !!paused;
+    source_snapshot_unlock();
 }
 
 int gc_service_inject_read_source(const char *path, ScePadData *out,
@@ -2502,17 +2784,19 @@ int gc_service_inject_source_digital_span(int slot, const char *path,
 }
 
 int gc_service_inject_read_source_checked(const GcServiceSource *expected,
-    ScePadData *out, uint8_t *raw, size_t raw_capacity, size_t *raw_length)
+    ScePadData *out, uint8_t *raw, size_t raw_capacity, size_t *raw_length, uint64_t *sequence)
 {
     if (out) memset(out, 0, sizeof *out);
     if (raw && raw_capacity) memset(raw, 0, raw_capacity);
     if (raw_length) *raw_length = 0;
+    if (sequence) *sequence = 0;
     if (!out) return 0;
     source_snapshot_lock();
     int slot = checked_source_slot(expected);
     if (slot >= 0 && !last_valid[slot]) slot = -1;
     if (slot >= 0) {
         copy_state(last_state[slot], out);
+        if (sequence) *sequence = sample_sequence[slot];
         size_t length = source_raw_length[slot];
         if (length > raw_capacity) length = raw_capacity;
         if (!raw) length = 0;

@@ -72,6 +72,8 @@
 #define T_INTR_AFTER     500    /* interrupt channel after control */
 #define T_CONN_TIMEOUT 20000    /* paging a pad */
 #define T_SETUP_TIMEOUT 30000   /* connection to ready */
+#define T_DISCONNECT_WAIT 2000  /* wait for a controller event before retry */
+#define T_USER_RECONNECT  5000  /* let an explicitly disconnected pad settle */
 #define T_CHAN_CONNECT  2500
 #define T_CFG_RESEND    1200
 #define CFG_TRIES          6
@@ -124,6 +126,8 @@ static const long k_le_backoff[LE_RETRIES] = { 300, 800, 1500 };
 #define DB_MAX            16
 #define DB_REC            64    /* one record in the store file */
 #define DB_MAGIC     "GHOSTT02"
+#define DB_SAVED_MAGIC "GHOSTT03"
+#define DB_SAVED_REC (DB_REC + GC_BT_NICKNAME_MAX + 4 + GC_BT_SAVED_PROFILE_MAX)
 
 /* ---- state -------------------------------------------------------------- */
 
@@ -149,6 +153,8 @@ typedef struct {
     uint8_t le, addr_type;
     uint16_t ediv;
     uint8_t rand[8], irk[16], has_irk;
+    GcBtPreference preference;
+    long reconnect_after;       /* in-memory hold after an explicit disconnect */
 } db_rec;
 
 #define LE_MAX_CHARS 24
@@ -250,7 +256,8 @@ typedef struct {
     int sdp_len;
 
     chan sdp, ctrl, intr;
-    int ready, disconnecting;
+    int ready, disconnecting, forgotten;
+    long user_disconnect_deadline, forget_retry_at;
 
     unsigned char rx[1024];
     int rx_len, rx_need;

@@ -154,6 +154,7 @@ void ToolboxUi::rebuild_task(const ServiceSnapshot::View &view) {
     const auto current = fresh_view(view);
     task_ = build_task_page(section_index_, section(), current,
         [this,&current](const Row &r){ return row_reading(r,current); });
+    if (task_.stick_calibration) tools_open_ = false;
     if (task_.scene == TaskScene::updates)
         update_screen_.decorate(task_, current);
     if (task_.scene == TaskScene::audio && !now_playing_.empty())
@@ -316,6 +317,7 @@ void ToolboxUi::draw_workspace(DrawList &list, const Fonts &fonts,
              * prompt's ink, so it can never collide with the sentence it
              * qualifies. The dot breathes while the service is listening. */
             const char *chip=p.tone==TaskTone::warning?"NEEDS ATTENTION":
+                             p.stick_calibration?(at==2?"PREVIEW":p.tone==TaskTone::busy?"MEASURING":"MEASURED"):
                              p.tone==TaskTone::busy?"LISTENING":
                              at>=3?"READY TO SAVE":at==0?"NOT STARTED":"ARMED";
             const float chip_w=fonts.mono.measure(chip,14);
@@ -327,7 +329,21 @@ void ToolboxUi::draw_workspace(DrawList &list, const Fonts &fonts,
         /* What the draft holds, oldest first and newest lit: the same rows
          * Square opens in full, cut to what fits beside the prompt. */
         facts(list,fonts,p.facts,1190,505,600,2);
-        if(!p.items.empty()) {
+        if (p.stick_calibration && !p.items.empty()) {
+            eyebrow(list,fonts,at==2?"Before to after":"Stick readings",1190,626);
+            for (std::size_t i=0;i<p.items.size() && i<4;++i) {
+                const float y=652.0f+42.0f*static_cast<float>(i);
+                hui::ui::text(list,fonts.semibold,p.items[i].title,1190,y,21,ink);
+                const std::string_view detail=p.items[i].detail;
+                constexpr std::string_view live_separator="  |  Live ";
+                const auto live_at=detail.find(live_separator);
+                hui::ui::text(list,fonts.regular,fit(fonts.regular,detail.substr(0,live_at),19,520),
+                              1284,y,19,muted);
+                if (live_at!=std::string_view::npos)
+                    hui::ui::text(list,fonts.regular,"Live "+std::string(detail.substr(live_at+live_separator.size())),
+                                  1284,y+20,17,accent);
+            }
+        } else if(!p.items.empty()) {
             const bool notice=p.items[0].title=="Mapping preview unavailable";
             const bool none=p.items[0].title=="No mappings to review yet";
             if(notice||none) {
@@ -584,8 +600,9 @@ void ToolboxUi::draw_hints(DrawList &list,const Fonts &fonts) const {
          * is the three full strings, which is the option a person needs when a
          * code will not scan; the verb stays the shared one so the footer row
          * keeps meaning the same thing on every workspace. */
-        if(!tools_open_) hints[n++]={hui::ui::Button::square,task_.scene==TaskScene::setup?"Review mappings":"Details"};
-        hints[n++]={hui::ui::Button::options,"Tools"};
+        if(!tools_open_) hints[n++]={hui::ui::Button::square,
+            task_.scene==TaskScene::setup && !task_.stick_calibration?"Review mappings":"Details"};
+        if(!task_.stick_calibration) hints[n++]={hui::ui::Button::options,"Tools"};
     }
     hui::ui::draw_hints(list,fonts,style,hints.data(),n,1824,true);
 }

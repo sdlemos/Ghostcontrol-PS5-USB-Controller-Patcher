@@ -186,6 +186,9 @@ static struct json_object *app_caps(void)
 #ifdef GC_APP_SERVICE_RESIDENT
     BOOL(o,"setup",1); BOOL(o,"bluetooth",1); BOOL(o,"console_id",1);
     BOOL(o,"device_inventory",1); BOOL(o,"motion",1);
+    BOOL(o,"support_export",1); BOOL(o,"title_output_rules",1);
+    BOOL(o,"controller_handoff",1); BOOL(o,"bluetooth_saved_controls",1);
+    BOOL(o,"stick_calibration",1);
     /* Compiled-in routing is not an API-only virtual identity provider.
      * Do not advertise console output or type support from a target macro. */
 #endif
@@ -303,6 +306,7 @@ static int app_status_locked(GcAppService *s,char *out,size_t cap)
     if (s->features_started && s->running && !gc_service_features_retiring()) {
         checks=json_object_new_object();
         json_object_object_add(o,"connection_checks",checks);
+        gc_service_features_extensions(o);
     }
     gc_service_features_slot(slots, checks);
 #endif

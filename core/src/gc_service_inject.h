@@ -27,24 +27,38 @@ typedef struct {
      * and not a new connection: transient faults leave connection_generation. */
     unsigned io_faults;
     GcControllerMatch binding;
+    GcBtPreference preference;
+    int virtual_slot, handoff_standby;
+    /* Report generation of the retained virtual slot, zero for a standby feed. */
+    uint64_t virtual_connection_generation;
 } GcServiceSource;
 
 /* Set before starting the BT worker; keep the store alive through close. */
 void gc_service_inject_set_config(struct GcConfigStore *config);
 size_t gc_service_inject_sources(GcServiceSource *out, size_t capacity);
+/* Accept an exact pair from the current process inventory for the resident
+ * tick. NULL means queued. Explicit standby applies only to the two selected
+ * connection generations. */
+const char *gc_service_inject_handoff(const char *session, const char *from_path,
+    uint64_t from_generation, const char *to_path, uint64_t to_generation,
+    int standby_only);
+/* Whether a request awaits the resident tick, with its latest worker error. */
+int gc_service_inject_handoff_status(const char **error);
+/* Neutralize service-owned virtual input while retaining virtual slots. */
+void gc_service_inject_set_paused(int paused);
 /* Reads original decoded input plus bounded latest raw HID report for setup.
  * Never returns another source's sample or applies its saved remapping. */
 int gc_service_inject_read_source(const char *path, ScePadData *out,
                                   uint8_t *raw, size_t raw_capacity,
                                   size_t *raw_length);
-/* Atomic original-input read for this exact observed connection. Rejects
- * path/model/protocol/generation mismatches and clears outputs on failure. */
 /* Byte window + bit mask carrying this slot's digital controls, derived from the
  * parsed descriptor (1-bit buttons and up-to-4-bit hats, wide fields such as a
  * per-frame counter excluded). Returns 0 and fills both when known, else -1. */
 int gc_service_inject_source_digital_span(int slot, const char *path, unsigned *offset, uint32_t *mask);
+/* Atomic original-input read for this exact connection. The optional sequence
+ * changes with each decoded report. Clears all outputs on a mismatch. */
 int gc_service_inject_read_source_checked(const GcServiceSource *expected,
-    ScePadData *out, uint8_t *raw, size_t raw_capacity, size_t *raw_length);
+    ScePadData *out, uint8_t *raw, size_t raw_capacity, size_t *raw_length, uint64_t *sequence);
 /* Acquire only inside a config writer transaction (or with no config in use).
  * Returns 0 with the source-transition fence held for this exact connection;
  * failure holds nothing. Release exactly once after commit/readback/rollback.

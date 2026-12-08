@@ -152,6 +152,12 @@ TaskPage service_task(const Section &catalog, const ServiceSnapshot::View &view,
 
         return page;
     }
+    const JsonReply output(json_raw_value(view.status_json, "output_options"));
+    if (output.is_true("output_paused"))
+        page.items.push_back({"Virtual output paused", output.string_field("running_title")});
+    const auto rules = output.raw("title_rules");
+    if (!rules.empty())
+        page.items.push_back({"Saved title pause rules", std::string(rules)});
     // STATUS.service describes input handling, not whether the IPC service
     // exists. An unknown state must not be guessed as stopped or running.
     const auto state = json_value(view.status_json, "service");

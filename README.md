@@ -8,6 +8,26 @@
 
 # Ghostcontrol
 
+## Toolbox 2.3.0
+
+A Toolbox 2.3.0 do fork `sdlemos` mantém o título `PPSA62838`. Extraia essa pasta do ZIP para o diretório de aplicativos homebrew do console. O ZIP já inclui o serviço. Use o ELF avulso se preferir iniciar o mesmo serviço separadamente.
+
+- [Aplicativo completo para PS5](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/releases/download/v2.3.0/Ghostcontrol-Toolbox-2.3.0-PPSA62838.zip)
+- [GhosttoothAPI.elf avulso](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/releases/download/v2.3.0/GhosttoothAPI.elf)
+- [Notas da versão e SHA-256](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/releases/tag/v2.3.0)
+
+Em **Controllers**, escolha **Switch controller for player** para selecionar o controle atual e um substituto já conectado. **Set backup controller** reserva um segundo controle para assumir a mesma saída virtual se o primeiro desconectar. A troca zera os comandos da fonte anterior antes de usar os do substituto. Selecione explicitamente a fonte de entrada quando usar USB e Bluetooth.
+
+Em **Bluetooth**, carregue o serviço e ligue um controle já pareado pelo botão PS. Use **Disconnect** para encerrar o vínculo ativo mantendo o pareamento e **Forget** para apagar o pareamento. A lista também aceita apelido, usuário e perfil por controle. O usuário preferido precisa estar conectado ao PS5. **Turn off** guarda a escolha de deixar o rádio desligado.
+
+Em **Setup**, a calibração de analógicos usa um controle Bluetooth Classic com identidade individual verificada. Deixe os analógicos soltos na primeira etapa, percorra o curso dos dois na segunda e compare os quatro eixos antes de salvar. A faixa de repouso vira a zona morta de cada eixo, e os extremos medidos definem o curso. A calibração fica ligada ao controle que você mediu.
+
+Em **Ghosttooth API → Tools**, **Pause virtual output for title** aceita o ID exato do jogo ou emulador. Enquanto o serviço observar esse título em execução, a saída virtual fica neutra. Os vínculos Bluetooth, a leitura física e o diagnóstico continuam ativos. Use **Remove title output pause** para retirar a regra.
+
+Em **Diagnostics**, **Export support report** salva o relatório em `/data/ghostcontrol-app-service/exports/ghostcontrol-diagnostics.txt`. Ele inclui versão e revisão, modelos USB/Bluetooth pelos IDs de produto, situação do TCP 3232 e do rádio, além da etapa de falha. O relatório exclui dados de pareamento, identificadores de conta e comandos brutos.
+
+Depois de atualizar a partir da 2.2.8, reinicie o Ghosttooth API para carregar o serviço da mesma versão da Toolbox.
+
 ## Toolbox 2.2.8
 
 A Toolbox 2.2.8 do fork `sdlemos` mantém o título `PPSA62838`. Extraia a pasta `PPSA62838` do ZIP para o diretório de aplicativos homebrew do console. O ZIP já inclui o serviço. O ELF avulso serve para quem prefere iniciar o mesmo serviço pelo carregador de ELF.
@@ -16,7 +36,7 @@ A Toolbox 2.2.8 do fork `sdlemos` mantém o título `PPSA62838`. Extraia a pasta
 - [GhosttoothAPI.elf avulso](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/releases/download/v2.2.8/GhosttoothAPI.elf)
 - [Notas da versão e hashes SHA-256](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/releases/tag/v2.2.8)
 
-Quem usa a Toolbox 2.2.6 pode instalar a 2.2.8 uma vez com o ZIP acima. A 2.2.6 consulta apenas o projeto original.
+A Toolbox 2.2.6 consulta apenas o projeto original. Para atualizar a partir dela, use o ZIP da versão atual no topo deste README.
 
 Em **Updates**, escolha **Verificar atualizações**. A Toolbox compara os canais `sdlemos` e `StonedModder`, mostra o resultado de cada consulta e destaca a versão mais recente elegível. Em **Baixar atualização**, escolha a origem. Só versões posteriores à instalada podem ser baixadas. O instalador confere a origem, o tamanho, o SHA-256, o título e a versão do pacote escolhido. Use a Toolbox e o `GhosttoothAPI.elf` da mesma versão para habilitar os dois canais.
 
@@ -60,7 +80,7 @@ O mapa Wii desta versão cobre botões e eixos. A validação física da Toolbox
 
 | | |
 |---|---|
-| Versão publicada do fork | **2.2.8** — [Release](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/releases/tag/v2.2.8) |
+| Versão publicada do fork | **2.3.0** — [Release](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/releases/tag/v2.3.0) |
 | Upstream reference | **2.2.5-beta** — native Toolbox title (PPSA62838 lineage) |
 | Layout | `core/` service · `ui/` homebrew app · `GhosttoothAPI/` companion ELF |
 | Private dev tree | [`ghostcontrol-toolbox-2.0`](https://github.com/StonedModder/ghostcontrol-toolbox-2.0) (this repo is the clean product mirror) |

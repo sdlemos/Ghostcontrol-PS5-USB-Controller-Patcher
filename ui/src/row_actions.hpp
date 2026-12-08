@@ -15,7 +15,14 @@ inline const char *command_capability(std::string_view command)
         command == "DUALSENSE_RUMBLE" || command == "DUALSENSE_RUMBLE_STOP") return "native_pad";
     if (command == "PROFILES" || command.starts_with("PROFILE_")) return "profiles";
     if (command.starts_with("SETUP_")) return "setup";
+    if (command == "BLUETOOTH_RENAME" || command == "BLUETOOTH_DISCONNECT" ||
+        command == "BLUETOOTH_PREFERRED_USER" || command == "BLUETOOTH_PREFERRED_PROFILE")
+        return "bluetooth_saved_controls";
     if (command.starts_with("BLUETOOTH_")) return "bluetooth";
+    if (command.starts_with("CALIBRATION_")) return "stick_calibration";
+    if (command.starts_with("HANDOFF_")) return "controller_handoff";
+    if (command.starts_with("TITLE_PAUSE_")) return "title_output_rules";
+    if (command == "DIAGNOSTICS_EXPORT") return "support_export";
     if (command.starts_with("UPDATE_")) return "update_sources";
     if (command == "CONSOLE_ID") return "console_id";
     if (command == "CONTROLLER_SAVE" || command == "CONTROLLERS" ||

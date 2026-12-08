@@ -30,6 +30,7 @@ int  vpad_init(void);
 /* Asks for a virtual pad for `slot`. It is created and identified by
  * vpad_poll() without blocking the caller; vpad_live() says when it is. */
 int  vpad_add(int slot);
+int  vpad_add_preferred(int slot, uint32_t user_id);
 
 /* Read-only connection milestones. The generation ties them to one source. */
 void vpad_connection_track(int slot, uint64_t generation);
@@ -56,6 +57,8 @@ void vpad_shutdown(void);
 const char *vpad_release_blocker(void);
 int vpad_shutdown_checked(void);
 int  vpad_live(int slot);
+/* Resident-loop query: this slot has no owned or unresolved virtual device. */
+int  vpad_slot_unused(int slot);
 /* Safe retry only if the request failed before scePadVirtualDeviceAddDevice. */
 int  vpad_retryable(int slot);
 
@@ -64,7 +67,8 @@ int  vpad_retryable(int slot);
 #if defined(GC_VPAD_RUMBLE_READBACK) && GC_VPAD_RUMBLE_READBACK
 int  vpad_rumble(int slot, uint8_t *strong, uint8_t *weak);
 #endif
-void vpad_update(int slot, const pad_state *st);
+/* Returns 1 when the report was accepted, or 0 when it could not be sent. */
+int  vpad_update(int slot, const pad_state *st);
 void vpad_remove(int slot);
 
 /* The user's own DualSense, read only. Returns 0 if it cannot be read;

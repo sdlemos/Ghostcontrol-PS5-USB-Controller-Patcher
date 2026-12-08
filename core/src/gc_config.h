@@ -173,6 +173,10 @@ typedef struct {
 } GcControllerResolution;
 int gc_config_resolve_controller(GcConfigStore *store,
     const GcControllerMatch *match, GcControllerResolution *out);
+/* A saved preference can select an applicable, enabled public profile. Exact
+ * instance ownership and admission rules still take precedence. */
+int gc_config_resolve_controller_preferred(GcConfigStore *store,
+    const GcControllerMatch *match, const char *preferred_profile, GcControllerResolution *out);
 int gc_config_find_controller_by_id(GcConfigStore *store, const char *id,
     GcControllerRule *out, uint64_t *generation);
 /* 0 = quarantined/invalid store; 1 = complete validated policy publication. */

@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.3.0
+
+- **Segundo DS4.** A busca Bluetooth volta a avançar quando o rádio deixa de confirmar o fim de uma busca anterior, preservando os controles que já estão ligados.
+- **Reconexão.** O serviço usa vínculos já salvos ao iniciar. Uma tentativa de autenticação que falha desconecta aquela tentativa e preserva o vínculo. Desligar o rádio pela Toolbox fica registrado.
+- **Controles salvos.** Apelido, usuário preferido, perfil e ações independentes de desconectar e esquecer.
+- **Troca de controle.** Troca manual e reserva explícita de um controle já conectado para a mesma saída virtual. A troca zera os comandos anteriores e preserva o jogador e o slot virtual. A associação de fontes USB e Bluetooth usa escolha explícita na Toolbox.
+- **Calibração.** Mede a faixa de repouso e o curso dos quatro eixos, mostra os valores antes e depois e só grava após confirmação para o controle Bluetooth Classic de identidade verificada. Leituras repetidas do mesmo relatório deixam de contar como novas amostras.
+- **Pausa por título.** Regras por ID de jogo ou emulador deixam a saída virtual neutra enquanto aquele título é observado em execução.
+- **Diagnóstico.** Exportação local de versão e revisão, IDs de produto, TCP 3232, estado do rádio, associação dos slots e primeira falha. O relatório exclui endereços, chaves, identificadores da conta e amostras brutas.
+
+O ELF de teste anterior da busca Bluetooth recebeu confirmação física com dois DS4. Reconexão depois de reiniciar, troca de controle durante uma partida, calibração e pausa por título ainda precisam de testes no console com a build final.
+
 ## 2.2.8
 
 - **Atualização.** Consulta independente ao fork e ao projeto original, com comparação por versão, resultado por canal e seleção explícita da origem. O instalador reutiliza o ZIP verificado do canal escolhido e confere o SHA-256 antes de extrair. O verificador usa o certificado de confiança embarcado, inclusive quando a pasta de dados ainda não existe.

@@ -185,7 +185,7 @@ link_t *link_new(host_t *h, const unsigned char *addr)
     return NULL;
 }
 
-void link_free(host_t *h, link_t *l)
+static void link_unpublish(host_t *h, link_t *l)
 {
     host_origin origin = captured_origin(h, l);
     int ready = l->ready;
@@ -193,15 +193,26 @@ void link_free(host_t *h, link_t *l)
     if (ready && ((host_storage *)h)->qualified)
         h->ev.on_disconnect_qualified(h->ev.ud, slot_of(h, l), &origin);
     else if (ready && h->ev.on_disconnect) h->ev.on_disconnect(h->ev.ud, slot_of(h, l));
+}
+
+void link_free(host_t *h, link_t *l)
+{
+    link_unpublish(h, l);
     le_abandon(h, l);           /* cancel any LE connection still in flight */
     *classic_acl(h, l) = 0;
     memset(l, 0, sizeof *l);
 }
 
-void link_disconnect(host_t *h, link_t *l, const char *why)
+static int send_link_disconnect(host_t *h, const link_t *l)
 {
     unsigned char p[3];
+    put16(p, l->handle);
+    p[2] = 0x13;                        /* remote user terminated */
+    return send_cmd(h, OP_DISCONNECT, p, 3);
+}
 
+void link_disconnect(host_t *h, link_t *l, const char *why)
+{
     if (!l->connected) {
         if (l->remote_pending) {
             if (!l->cancel_sent) {
@@ -218,10 +229,7 @@ void link_disconnect(host_t *h, link_t *l, const char *why)
     }
     if (l->disconnecting) return;
     log_line("pad %s: disconnecting (%s)", addr_str(l->addr), why);
-    put16(p, l->handle);
-    p[2] = 0x13;                        /* remote user terminated */
-    send_cmd(h, OP_DISCONNECT, p, 3);
-    l->disconnecting = 1;
+    if (send_link_disconnect(h, l)) l->disconnecting = 1;
 }
 
 /* ---- paired-pad store ----------------------------------------------------- */
@@ -237,7 +245,18 @@ db_rec *db_find(host_t *h, const unsigned char *addr)
 
 /* The store file: a magic string, then one fixed-size record per pad:
  *   addr 6, key 16, key type 1, vid 2, pid 2, le 1, addr type 1, ediv 2,
- *   rand 8, irk 16, has irk 1, padding */
+ *   rand 8, irk 16, has irk 1, padding.
+ * Version 03 appends nickname, user ID (little-endian), and profile ID.
+ * Stores with default preferences keep the original format. */
+static int db_open_read(const char *path, struct stat *st)
+{
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    if (fstat(fd, st) == 0 && S_ISREG(st->st_mode)) return fd;
+    close(fd);
+    return -1;
+}
+
 /* Pairing can run before the UI has created the service state directory. */
 static int db_make_parent(const char *path)
 {
@@ -278,10 +297,16 @@ int db_save(host_t *h)
         log_line("store: cannot write %s: errno %d", tmp, errno);
         return 0;
     }
-    ok = fwrite(DB_MAGIC, 1, 8, f) == 8;
+    int extended = 0;
+    for (i = 0; i < h->ndb; ++i) {
+        const GcBtPreference *p = &h->db[i].preference;
+        if (p->nickname[0] || p->user_id || p->profile_id[0]) extended = 1;
+    }
+    const size_t record_size = extended ? DB_SAVED_REC : DB_REC;
+    ok = fwrite(extended ? DB_SAVED_MAGIC : DB_MAGIC, 1, 8, f) == 8;
     for (i = 0; ok && i < h->ndb; i++) {
         const db_rec *d = &h->db[i];
-        unsigned char r[DB_REC];
+        unsigned char r[DB_SAVED_REC];
 
         memset(r, 0, sizeof r);
         memcpy(r, d->addr, 6);
@@ -295,7 +320,11 @@ int db_save(host_t *h)
         memcpy(r + 31, d->rand, 8);
         memcpy(r + 39, d->irk, 16);
         r[55] = d->has_irk;
-        ok = fwrite(r, 1, sizeof r, f) == sizeof r;
+        memcpy(r + DB_REC, d->preference.nickname, GC_BT_NICKNAME_MAX);
+        put32(r + DB_REC + GC_BT_NICKNAME_MAX, d->preference.user_id);
+        memcpy(r + DB_REC + GC_BT_NICKNAME_MAX + 4,
+               d->preference.profile_id, GC_BT_SAVED_PROFILE_MAX);
+        ok = fwrite(r, 1, record_size, f) == record_size;
     }
     if (!ok || fflush(f) != 0 || ferror(f)) ok = 0;
     if (fclose(f) != 0) ok = 0;
@@ -311,18 +340,27 @@ int db_save(host_t *h)
 
 static void db_load(host_t *h)
 {
-    FILE *f = fopen(h->db_path, "rb");
-    unsigned char r[DB_REC];
+    struct stat st;
+    unsigned char r[DB_SAVED_REC];
 
     h->ndb = 0;
-    if (!f) return;
-    if (fread(r, 1, 8, f) != 8 || memcmp(r, DB_MAGIC, 8) != 0) {
+    const int fd = db_open_read(h->db_path, &st);
+    if (fd < 0) return;
+    FILE *f = fdopen(fd, "rb");
+    if (!f) {
+        close(fd);
+        return;
+    }
+    if (fread(r, 1, 8, f) != 8 ||
+        (memcmp(r, DB_MAGIC, 8) != 0 && memcmp(r, DB_SAVED_MAGIC, 8) != 0)) {
         log_line("store: %s is not a GhostTooth store, ignored", h->db_path);
         fclose(f);
         return;
     }
-    while (h->ndb < DB_MAX && fread(r, 1, sizeof r, f) == sizeof r) {
+    const size_t record_size = !memcmp(r, DB_SAVED_MAGIC, 8) ? DB_SAVED_REC : DB_REC;
+    while (h->ndb < DB_MAX && fread(r, 1, record_size, f) == record_size) {
         db_rec *d = &h->db[h->ndb++];
+        memset(d, 0, sizeof *d);
         memcpy(d->addr, r, 6);
         memcpy(d->key, r + 6, 16);
         d->type = r[22];
@@ -334,6 +372,13 @@ static void db_load(host_t *h)
         memcpy(d->rand, r + 31, 8);
         memcpy(d->irk, r + 39, 16);
         d->has_irk = r[55];
+        if (record_size == DB_SAVED_REC) {
+            memcpy(d->preference.nickname, r + DB_REC, GC_BT_NICKNAME_MAX - 1);
+            const unsigned char *user = r + DB_REC + GC_BT_NICKNAME_MAX;
+            d->preference.user_id = (uint32_t)user[0] |
+                ((uint32_t)user[1] << 8) | ((uint32_t)user[2] << 16) | ((uint32_t)user[3] << 24);
+            memcpy(d->preference.profile_id, user + 4, GC_BT_SAVED_PROFILE_MAX - 1);
+        }
     }
     fclose(f);
     log_line("store: %d paired pad(s)", h->ndb);
@@ -342,14 +387,15 @@ static void db_load(host_t *h)
 int host_has_saved_bonds(const char *path)
 {
     if (!path || !*path) return 0;
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return 0;
     struct stat st;
+    int fd = db_open_read(path, &st);
+    if (fd < 0) return 0;
     unsigned char magic[8];
-    int saved = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-                st.st_size >= (off_t)(sizeof magic + DB_REC) &&
-                read(fd, magic, sizeof magic) == (ssize_t)sizeof magic &&
-                memcmp(magic, DB_MAGIC, sizeof magic) == 0;
+    int saved = read(fd, magic, sizeof magic) == (ssize_t)sizeof magic &&
+                ((!memcmp(magic, DB_MAGIC, sizeof magic) &&
+                  st.st_size >= (off_t)(sizeof magic + DB_REC)) ||
+                 (!memcmp(magic, DB_SAVED_MAGIC, sizeof magic) &&
+                  st.st_size >= (off_t)(sizeof magic + DB_SAVED_REC)));
     close(fd);
     return saved;
 }
@@ -1066,6 +1112,8 @@ void link_input(host_t *h, link_t *l, const unsigned char *rep, int len)
 /* Ready callbacks and snapshots describe the same observed peer, in HCI
  * (least-significant byte first) order. LE bond identities stay confined to
  * the paired-store APIs; neither those nor a default le==0 qualify Classic. */
+static const unsigned char *link_identity(const link_t *l);
+
 static void fill_pad_info(const host_t *h, const link_t *l, pad_info *info)
 {
     memset(info, 0, sizeof *info);
@@ -1079,6 +1127,12 @@ static void fill_pad_info(const host_t *h, const link_t *l, pad_info *info)
     }
     info->le = l->le;
     if (!l->connected || l->disconnecting) return;
+    for (int i = 0; i < h->ndb; ++i) {
+        if (memcmp(link_identity(l), h->db[i].addr, 6) == 0) {
+            info->preference = h->db[i].preference;
+            break;
+        }
+    }
     if (l->le) {
         info->instance_transport = GC_INSTANCE_TRANSPORT_LE;
     } else if (((const host_storage *)h)->classic_acl[l - h->links]) {
@@ -1094,7 +1148,7 @@ void link_ready(host_t *h, link_t *l)
     pad_info info;
 
     host_origin origin = captured_origin(h, l);
-    if (h->dead || h->closing || !origin.occurrence || !l->prof) return;
+    if (h->dead || h->closing || l->forgotten || !origin.occurrence || !l->prof) return;
     l->ready = 1;
     fill_pad_info(h, l, &info);
     log_line("pad %s: ready as %s in slot %d", addr_str(l->addr), l->prof->name, slot_of(h, l));
@@ -1169,6 +1223,7 @@ static void on_acl(host_t *h, const unsigned char *pkt, int len)
     dlen = (int)le16(pkt + 2);
     l = link_by_handle(h, hdr);
     if (!l) { h->acl_stale++; return; }             /* not one of our links */
+    if (l->forgotten) return;
     if (4 + dlen > len) { h->acl_malformed++; return; }   /* cut short */
 
     if (pb == 1) {                      /* continuation */
@@ -1317,7 +1372,9 @@ static void pair_with(host_t *h, const unsigned char *rec)
     link_t *l;
 
     if (h->closing || link_by_addr(h, rec)) return;
-    if (db_find(h, rec)) {
+    db_rec *bond = db_find(h, rec);
+    if (bond) {
+        if (now_ms() < bond->reconnect_after) return;
         log_line("pad %s: in pairing mode again, forgetting its old key", addr_str(rec));
         if (!db_forget(h, rec)) {
             /* Do not begin a replacement bond while the previous key may
@@ -1486,7 +1543,9 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         if (len < 12 || ev[11] != 1) break;
         {
             db_rec *r = db_find(h, ev + 2);
-            if (!r || r->le || link_by_addr(h, ev + 2)) break;      /* not ours */
+            if (!r || r->le || model_is_dualsense(r->vid, r->pid) ||
+                is_banned(h, ev + 2) || link_by_addr(h, ev + 2) ||
+                now_ms() < r->reconnect_after) break;
         }
         if (h->closing) {
             memcpy(p, ev + 2, 6); p[6] = 0x0D;
@@ -1530,13 +1589,22 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         l->connected = 1;
         l->handle = le16(ev + 3) & 0x0FFF;
         l->t_conn = now_ms();
-        if (h->closing) link_disconnect(h, l, "closing completion");
+        if (h->closing || l->forgotten) link_disconnect(h, l, "closing completion");
         log_line("pad %s: connected, handle %#05x", addr_str(l->addr), l->handle);
         break;
 
     case 0x05:  /* Disconnection Complete: status, handle, reason */
         if (len < 6 || !(l = link_by_handle(h, le16(ev + 3)))) break;
-        if (ev[2] != 0) break; /* Rejection is not link termination. */
+        if (ev[2] != 0) {
+            /* A handle-bearing rejection leaves this ACL and its owner live. */
+            l->user_disconnect_deadline = 0;
+            l->disconnecting = 0;
+            break;
+        }
+        if (l->user_disconnect_deadline > now_ms()) {
+            db_rec *bond = db_find(h, link_identity(l));
+            if (bond) bond->reconnect_after = now_ms() + T_USER_RECONNECT;
+        }
         log_line("pad %s: disconnected (reason %#04x)", addr_str(l->addr), ev[5]);
         link_free(h, l);
         break;
@@ -1706,7 +1774,7 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x18:  /* Link Key Notification: addr, key, type */
-        if (len < 25 || !(l = link_by_addr(h, ev + 2))) break;
+        if (len < 25 || !(l = link_by_addr(h, ev + 2)) || l->forgotten) break;
         {
             db_rec *r = db_put(h, ev + 2);
             memcpy(r->key, ev + 8, 16);
@@ -1745,6 +1813,14 @@ static void link_step(host_t *h, link_t *l, long now)
 {
     unsigned char p[3];
 
+    if (l->forgotten) {
+        if (now >= l->forget_retry_at) {
+            l->forget_retry_at = now + T_DISCONNECT_WAIT;
+            l->disconnecting = 0;
+            link_disconnect(h, l, "forgotten from Toolbox");
+        }
+        return;
+    }
     if (l->le) {
         le_step(h, l, now);
         return;
@@ -2091,9 +2167,11 @@ int host_paired_get(const host_t *h, int i, host_paired_info *out)
     out->vid = d->vid;
     out->pid = d->pid;
     out->le = d->le;
+    out->preference = d->preference;
     for (k = 0; k < HOST_MAX_PADS; k++) {
         const link_t *l = &h->links[k];
-        if (l->used && l->ready && memcmp(link_identity(l), d->addr, 6) == 0) out->connected = 1;
+        if (l->used && l->ready && l->connected &&
+            memcmp(link_identity(l), d->addr, 6) == 0) out->connected = 1;
     }
     return 1;
 }
@@ -2118,23 +2196,108 @@ int host_pad_get_qualified(host_t *h, int slot, host_origin *origin, pad_info *i
     return origin->occurrence != 0;
 }
 
+int host_disconnect(host_t *h, const unsigned char addr[6])
+{
+    if (!h || !addr || h->dead || h->closing) return 0;
+    const db_rec *bond = db_find(h, addr);
+    if (!bond || model_is_dualsense(bond->vid, bond->pid) || is_banned(h, addr)) return 0;
+    const long now = now_ms();
+    for (int k = 0; k < HOST_MAX_PADS; ++k) {
+        link_t *l = &h->links[k];
+        if (l->used && l->ready && l->connected && !l->disconnecting &&
+            !model_is_dualsense(l->vid, l->pid) &&
+            now >= l->user_disconnect_deadline &&
+            memcmp(link_identity(l), addr, 6) == 0) {
+            if (!send_link_disconnect(h, l)) return 0;
+            l->user_disconnect_deadline = now + T_DISCONNECT_WAIT;
+            log_line("pad %s: disconnect requested from Toolbox", addr_str(l->addr));
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int host_forget(host_t *h, const unsigned char addr[6])
 {
-    int k;
-
-    if (!h || !addr || h->closing || !db_find(h, addr)) return 0;
-    for (k = 0; k < HOST_MAX_PADS; k++) {
-        link_t *l = &h->links[k];
-        if (l->used && memcmp(link_identity(l), addr, 6) == 0)
-            link_disconnect(h, l, "forgotten from the web page");
-    }
+    if (!h || !addr || h->closing) return 0;
+    const db_rec *bond = db_find(h, addr);
+    if (!bond) return 0;
+    const int console_pad = model_is_dualsense(bond->vid, bond->pid);
     if (!db_forget(h, addr)) {
         log_line("pad %s: persistent forget failed; bond remains paired and may return after restart",
                  addr_str(addr));
         return 0;
     }
+    for (int k = 0; !console_pad && k < HOST_MAX_PADS; ++k) {
+        link_t *l = &h->links[k];
+        if (l->used && memcmp(link_identity(l), addr, 6) == 0 &&
+            !model_is_dualsense(l->vid, l->pid) && !is_banned(h, l->addr)) {
+            l->forgotten = 1;
+            l->forget_retry_at = now_ms() + T_DISCONNECT_WAIT;
+            link_unpublish(h, l);
+            link_disconnect(h, l, "forgotten from Toolbox");
+        }
+    }
     log_line("pad %s: forgotten", addr_str(addr));
     return 1;
+}
+
+int host_set_preference(host_t *h, const unsigned char addr[6],
+                        const GcBtPreference *preference, unsigned fields)
+{
+    if (!h || !addr || !preference || !fields || h->closing ||
+        (fields & ~(GC_BT_PREF_NICKNAME | GC_BT_PREF_USER | GC_BT_PREF_PROFILE)))
+        return 0;
+    db_rec *record = db_find(h, addr);
+    if (!record) return 0;
+    const GcBtPreference previous = record->preference;
+    GcBtPreference *saved = &record->preference;
+    if (fields & GC_BT_PREF_NICKNAME) {
+        memset(saved->nickname, 0, sizeof saved->nickname);
+        snprintf(saved->nickname, sizeof saved->nickname, "%.*s",
+                 (int)sizeof saved->nickname - 1, preference->nickname);
+    }
+    if (fields & GC_BT_PREF_USER) saved->user_id = preference->user_id;
+    if (fields & GC_BT_PREF_PROFILE) {
+        memset(saved->profile_id, 0, sizeof saved->profile_id);
+        snprintf(saved->profile_id, sizeof saved->profile_id, "%.*s",
+                 (int)sizeof saved->profile_id - 1, preference->profile_id);
+    }
+    if (db_save(h)) return 1;
+    *saved = previous;
+    return 0;
+}
+
+static host_t *host_saved_open(const char *path)
+{
+    if (!path || !*path || strlen(path) >= sizeof(((host_t *)0)->db_path)) return NULL;
+    host_t *h = calloc(1, sizeof *h);
+    if (!h) return NULL;
+    strcpy(h->db_path, path);
+    db_load(h);
+    return h;
+}
+
+int host_saved_list(const char *path, host_paired_info *out, int capacity)
+{
+    if (!out || capacity <= 0) return 0;
+    host_t *h = host_saved_open(path);
+    if (!h) return 0;
+    int count = 0;
+    while (count < capacity && host_paired_get(h, count, &out[count])) ++count;
+    free(h);
+    return count;
+}
+
+int host_saved_update(const char *path, const unsigned char addr[6],
+                      const GcBtPreference *preference, unsigned fields)
+{
+    host_t *h = host_saved_open(path);
+    if (!h) return 0;
+    const int ok = preference ? host_set_preference(h, addr, preference, fields)
+                              : host_forget(h, addr);
+    free(h);
+    return ok;
 }
 
 /* ---- controller setup ----------------------------------------------------- */

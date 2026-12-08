@@ -5,6 +5,7 @@
 #define PH_PAD_H
 
 #include <stdint.h>
+#include "../gc_bt_preference.h"
 #include "../gc_controller_instance.h"
 
 enum {
@@ -62,6 +63,7 @@ typedef struct {
     int            le;   /* a Bluetooth LE pad */
     GcInstanceTransport instance_transport;
     GcInstanceProof instance_proof;
+    GcBtPreference preference;
 } pad_info;
 
 static inline void pad_state_reset(pad_state *s)

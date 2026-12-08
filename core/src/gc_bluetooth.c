@@ -3,23 +3,17 @@
  *
  * Bluetooth now runs inside the resident core (gc_bt.c) as one more input
  * source beside USB and GhostPad. This file only turns the live engine
- * snapshot into the JSON the Toolbox already reads, and validates the
- * address a Forget request carries. There are no status files, request
+ * snapshot into JSON the Toolbox reads, and validates its saved-device
+ * requests. There are no status files, request
  * files, or a separate process any more. */
 #define _POSIX_C_SOURCE 200809L
 #include "gc_bluetooth.h"
 
 #include <ctype.h>
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
-
-static void append_addr(char out[18], const unsigned char addr[6])
-{
-    /* Identity address, most-significant byte first for display. */
-    snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X",
-             addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
-}
 
 static int append(char **cursor, size_t *left, const char *fmt, ...)
 {
@@ -136,15 +130,19 @@ int gc_bluetooth_format_status(const GcBtStatus *status, char *response,
         return -1;
 
     for (int i = 0; i < status->paired_count; ++i) {
-        char addr[18];
-        append_addr(addr, status->paired[i].addr);
+        const GcBtPreference *p = &status->paired[i].preference;
+        char nickname[2 * GC_BT_NICKNAME_MAX], profile[2 * GC_BT_SAVED_PROFILE_MAX];
+        json_escape(p->nickname, nickname, sizeof nickname);
+        json_escape(p->profile_id, profile, sizeof profile);
         if (append(&cursor, &left,
-                   "%s{\"address\":\"%s\",\"vid\":\"%04x\",\"pid\":\"%04x\","
-                   "\"le\":%s,\"connected\":%s}",
-                   i ? "," : "", addr,
+                   "%s{\"device\":\"%s\",\"vid\":\"%04x\",\"pid\":\"%04x\","
+                   "\"le\":%s,\"connected\":%s,\"nickname\":\"%s\","
+                   "\"preferred_user_id\":%" PRIu32 ",\"preferred_profile_id\":\"%s\"}",
+                   i ? "," : "", status->paired[i].device,
                    status->paired[i].vid, status->paired[i].pid,
                    status->paired[i].le ? "true" : "false",
-                   status->paired[i].connected ? "true" : "false") != 0)
+                   status->paired[i].connected ? "true" : "false",
+                   nickname, p->user_id, profile) != 0)
             return -1;
     }
 
@@ -152,14 +150,13 @@ int gc_bluetooth_format_status(const GcBtStatus *status, char *response,
         return -1;
 
     for (int i = 0; i < status->controller_count; ++i) {
-        char addr[18], profile[96];
-        append_addr(addr, status->controllers[i].addr);
+        char profile[96];
         json_escape(status->controllers[i].profile, profile, sizeof(profile));
         if (append(&cursor, &left,
-                   "%s{\"slot\":%d,\"profile\":\"%s\",\"address\":\"%s\","
+                   "%s{\"slot\":%d,\"profile\":\"%s\","
                    "\"vid\":\"%04x\",\"pid\":\"%04x\",\"le\":%s,"
                    "\"virtualPad\":%s}",
-                   i ? "," : "", status->controllers[i].slot, profile, addr,
+                   i ? "," : "", status->controllers[i].slot, profile,
                    status->controllers[i].vid, status->controllers[i].pid,
                    status->controllers[i].le ? "true" : "false",
                    status->controllers[i].virtual_pad ? "true" : "false") != 0)
@@ -193,4 +190,105 @@ int gc_bluetooth_canonical_address(const char *argument, char out[18])
     }
     out[17] = '\0';
     return 0;
+}
+
+static int hex_value(unsigned char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static int valid_nickname(const unsigned char *text, size_t length)
+{
+    size_t i = 0;
+    while (i < length) {
+        const unsigned char first = text[i++];
+        if (first >= 0x20 && first < 0x7f) continue;
+        if (first < 0xc2 || first > 0xf4) return 0;
+        const unsigned extra = first < 0xe0 ? 1 : first < 0xf0 ? 2 : 3;
+        if (length - i < extra) return 0;
+        if ((first == 0xc2 && text[i] < 0xa0) ||
+            (first == 0xe0 && text[i] < 0xa0) || (first == 0xed && text[i] >= 0xa0) ||
+            (first == 0xf0 && text[i] < 0x90) || (first == 0xf4 && text[i] >= 0x90))
+            return 0;
+        for (unsigned j = 0; j < extra; ++j)
+            if ((text[i++] & 0xc0) != 0x80) return 0;
+    }
+    return 1;
+}
+
+int gc_bluetooth_parse_preference(const char *argument, unsigned field,
+                                  char device[GC_BT_DEVICE_MAX], GcBtPreference *out)
+{
+    if (!argument || !device || !out) return -1;
+    char decoded[GC_BT_DEVICE_MAX + GC_BT_NICKNAME_MAX];
+    if (field == GC_BT_PREF_NICKNAME) {
+        size_t n = strlen(argument);
+        if (n % 2 || n / 2 >= sizeof decoded) return -1;
+        for (size_t i = 0; i < n / 2; ++i) {
+            const int hi = hex_value((unsigned char)argument[2 * i]);
+            const int lo = hex_value((unsigned char)argument[2 * i + 1]);
+            if (hi < 0 || lo < 0 || (!hi && !lo)) return -1;
+            decoded[i] = (char)(hi * 16 + lo);
+        }
+        decoded[n / 2] = '\0';
+        argument = decoded;
+    }
+    const char *separator = strchr(argument, '|');
+    if (!separator || separator - argument != GC_BT_DEVICE_MAX - 1) return -1;
+    for (const char *p = argument; p < separator; ++p)
+        if (hex_value((unsigned char)*p) < 0) return -1;
+
+    GcBtPreference parsed = {0};
+    const char *value = separator + 1;
+    const size_t length = strlen(value);
+    if (field == GC_BT_PREF_NICKNAME) {
+        if (length >= sizeof parsed.nickname || !valid_nickname((const unsigned char *)value, length))
+            return -1;
+        memcpy(parsed.nickname, value, length + 1);
+    } else if (field == GC_BT_PREF_USER) {
+        if (!length || length > 10) return -1;
+        uint64_t id = 0;
+        for (size_t i = 0; i < length; ++i) {
+            if (value[i] < '0' || value[i] > '9') return -1;
+            id = 10 * id + (unsigned)(value[i] - '0');
+        }
+        if (id >= UINT32_MAX) return -1;
+        parsed.user_id = (uint32_t)id;
+    } else if (field == GC_BT_PREF_PROFILE) {
+        if (length >= sizeof parsed.profile_id || !strcmp(value, ".") || !strcmp(value, "..")) return -1;
+        for (size_t i = 0; i < length; ++i) {
+            const unsigned char c = (unsigned char)value[i];
+            if (!isalnum(c) && c != '-' && c != '_' && c != '.') return -1;
+        }
+        memcpy(parsed.profile_id, value, length + 1);
+    } else {
+        return -1;
+    }
+    memcpy(device, argument, GC_BT_DEVICE_MAX - 1);
+    device[GC_BT_DEVICE_MAX - 1] = '\0';
+    *out = parsed;
+    return 0;
+}
+
+#ifdef __PROSPERO__
+int32_t sceUserServiceGetLoginUserIdList(int32_t list[4]);
+#endif
+
+int gc_bluetooth_format_users(char *response, size_t response_size)
+{
+    if (!response || !response_size) return -1;
+    char *cursor = response;
+    size_t left = response_size;
+    if (append(&cursor, &left, "{\"ok\":true,\"users\":[\"0\"") != 0) return -1;
+#ifdef __PROSPERO__
+    int32_t users[4] = {-1, -1, -1, -1};
+    if (sceUserServiceGetLoginUserIdList(users) == 0)
+        for (size_t i = 0; i < sizeof users / sizeof users[0]; ++i)
+            if (users[i] != 0 && users[i] != -1 &&
+                append(&cursor, &left, ",\"%" PRIu32 "\"", (uint32_t)users[i]) != 0)
+                return -1;
+#endif
+    return append(&cursor, &left, "]}\n");
 }

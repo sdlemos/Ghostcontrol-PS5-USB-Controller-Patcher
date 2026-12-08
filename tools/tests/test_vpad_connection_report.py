@@ -16,6 +16,7 @@ test = r"""
 #include "bt/vpad_connection_report.h"
 
 static int32_t main_user(void) { return 0x100; }
+static struct { uint32_t preferred_user; } g_slot[4];
 static int sceUserServiceGetLoginUserIdList(int32_t *out) {
     const int32_t valid[4] = {0x100, 0x200, 0, -1};
     memcpy(out, valid, sizeof valid);
@@ -56,6 +57,10 @@ int main(void)
     write_preference("bind_user_1", "  0x200\r\n");
     write_preference("bind_user_2", "100\n");
     assert(slot_user(0, &reason) == 0x200);
+    assert(slot_user(1, &reason) == 0x100);
+    g_slot[1].preferred_user = 0x200;
+    assert(slot_user(1, &reason) == 0x200);
+    g_slot[1].preferred_user = 0x300;
     assert(slot_user(1, &reason) == 0x100);
     write_preference("bind_user_2", "300\n");
     assert(slot_user(1, &reason) == -1 && !strcmp(reason, "slot_user_not_signed_in"));

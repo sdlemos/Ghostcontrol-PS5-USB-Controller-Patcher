@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 
+#include <stddef.h>
 #include <sys/types.h>
 
 /* Creates missing components and rejects any existing component that is not a
@@ -13,3 +14,6 @@ int gc_ensure_real_directory_tree(const char *path, mode_t create_mode);
  * to this helper and are rejected in flags; callers that need truncation must
  * do it only after this function has validated the open descriptor. */
 int gc_open_private_regular(const char *path, int flags, int create);
+
+/* Replace with a private file written beside the destination before rename. */
+int gc_replace_private_regular(const char *path, const void *data, size_t size);

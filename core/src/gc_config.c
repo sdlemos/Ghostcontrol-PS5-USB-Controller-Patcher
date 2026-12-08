@@ -1568,8 +1568,8 @@ controller_match_valid(const GcControllerMatch *m)
 
 /* Exactly one snapshot joins classification, rule, profile and publication. */
 int
-gc_config_resolve_controller(GcConfigStore *store, const GcControllerMatch *match,
-                             GcControllerResolution *out)
+gc_config_resolve_controller_preferred(GcConfigStore *store, const GcControllerMatch *match,
+                                       const char *preferred_profile, GcControllerResolution *out)
 {
     if (out) memset(out, 0, sizeof(*out));
     if (!store || !out || !controller_match_valid(match)) return -1;
@@ -1626,13 +1626,23 @@ gc_config_resolve_controller(GcConfigStore *store, const GcControllerMatch *matc
     }
     out->kind = rule ? GC_RESOLVE_MODEL : GC_RESOLVE_NONE;
     int selected = -1, best_score = -1;
-    if (strcasecmp(store->runtime.active_profile, "auto")) {
+    if (preferred_profile && *preferred_profile) {
+        for (size_t i = 0; i < store->profile_count; ++i) {
+            const GcProfile *p = &store->profiles[i];
+            if (!strcmp(preferred_profile, p->id) &&
+                gc_profile_match_score(p, match->vid, match->pid, match->protocol) >= 0) {
+                selected = (int)i;
+                break;
+            }
+        }
+    }
+    if (selected < 0 && strcasecmp(store->runtime.active_profile, "auto")) {
         for (size_t i = 0; i < store->profile_count; ++i) {
             const GcProfile *p = &store->profiles[i];
             if (!strcmp(store->runtime.active_profile, p->id) && p->enabled &&
                 !p->owner_controller_id[0] && !p->owner_instance_id[0]) { selected = (int)i; break; }
         }
-    } else {
+    } else if (selected < 0) {
         for (size_t i = 0; i < store->profile_count; ++i) {
             int score = gc_profile_match_score(&store->profiles[i], match->vid, match->pid, match->protocol);
             if (score > best_score) { selected = (int)i; best_score = score; }
@@ -1642,6 +1652,13 @@ gc_config_resolve_controller(GcConfigStore *store, const GcControllerMatch *matc
 done:
     pthread_mutex_unlock(&store->lock);
     return 0;
+}
+
+int
+gc_config_resolve_controller(GcConfigStore *store, const GcControllerMatch *match,
+                             GcControllerResolution *out)
+{
+    return gc_config_resolve_controller_preferred(store, match, NULL, out);
 }
 
 int

@@ -1301,6 +1301,69 @@ void ToolboxUi::show_reader(std::string title, std::vector<std::string> lines,
     feedback.play(Cue::modal_open);
 }
 
+static bool handoff_picker_items(std::string_view body, OverlayRequest &request)
+{
+    const auto items = json_raw_value(body, "items");
+    if (items.size() < 2 || items.front() != '[' || items.back() != ']') return false;
+    std::size_t pos = 1;
+    while (pos < items.size() - 1) {
+        json_detail::skip_space(items, pos);
+        const auto start = pos;
+        if (pos >= items.size() || items[pos] != '{' || !json_detail::value_end(items, pos))
+            return false;
+        const JsonReply item(items.substr(start, pos - start));
+        auto label = item.string_field("label");
+        auto value = item.string_field("value");
+        const auto safe = [](const std::string &s) {
+            return !s.empty() && std::none_of(s.begin(), s.end(),
+                [](unsigned char c) { return c < 32 || c == 127; });
+        };
+        if (!safe(label) || !safe(value) || request.items.size() >= 4 ||
+            std::find(request.item_values.begin(), request.item_values.end(), value) != request.item_values.end())
+            return false;
+        request.items.push_back(std::move(label));
+        request.item_values.push_back(std::move(value));
+        json_detail::skip_space(items, pos);
+        if (pos == items.size() - 1) break;
+        if (pos >= items.size() || items[pos++] != ',') return false;
+    }
+    return !request.items.empty();
+}
+
+static bool bluetooth_choice_items(std::string_view body, bool users, OverlayRequest &request)
+{
+    const JsonReply reply(body);
+    const auto array = reply.raw(users ? "users" : "profiles");
+    if (!reply.success() || array.size() < 2 || array.front() != '[' || array.back() != ']') return false;
+    request.items.emplace_back("Automatic");
+    request.item_values.emplace_back(users ? "0" : "");
+    std::size_t pos = 1;
+    json_detail::skip_space(array, pos);
+    while (pos < array.size() && array[pos] != ']') {
+        const auto start = pos;
+        if (array[pos] != '"' || !json_detail::value_end(array, pos)) return false;
+        auto value = JsonReply::decode(array.substr(start, pos - start));
+        const auto valid_character = [users](unsigned char c) {
+            if (c >= '0' && c <= '9') return true;
+            return !users && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                              c == '-' || c == '_' || c == '.');
+        };
+        if (value.empty() || value.size() > (users ? 10u : 63u) ||
+            !std::all_of(value.begin(), value.end(), valid_character)) return false;
+        if (!(users && value == "0")) {
+            if (std::find(request.item_values.begin(), request.item_values.end(), value) != request.item_values.end())
+                return false;
+            request.items.push_back(users ? "User " + value : value);
+            request.item_values.push_back(std::move(value));
+        }
+        json_detail::skip_space(array, pos);
+        if (pos == array.size() - 1) break;
+        if (pos >= array.size() || array[pos++] != ',') return false;
+        json_detail::skip_space(array, pos);
+    }
+    return pos == array.size() - 1;
+}
+
 void ToolboxUi::open_overlay_for_row(const Row &row, const ServiceSnapshot::View &service,
                                      hui::ui::Feedback &feedback)
 {
@@ -1556,7 +1619,32 @@ void ToolboxUi::open_chain_next(hui::ui::Feedback &feedback)
     switch (row.overlay_next)
     {
     case OverlayKind::picker:
-        if (row.picker_source == PickerSource::controller_rules) {
+        if (row.picker_source == PickerSource::bluetooth_paired) {
+            const bool users = row.overlay_next_command && std::string_view(row.overlay_next_command) == "BLUETOOTH_USERS";
+            request.label = users ? "Choose a signed-in user" : "Choose a saved profile";
+            if (!service_ || !bluetooth_choice_items(service_->fetch_request(chain_.fetch_request).body, users, request)) {
+                chain_ = Chain{}; overlay_row_ = nullptr;
+                show_toast("Could not load saved choices.");
+                return;
+            }
+            const auto choices = service_->read().bluetooth_paired;
+            const auto device = std::find_if(choices.begin(), choices.end(), [&](const auto &item) {
+                return item.device == chain_.first.item_value;
+            });
+            if (device != choices.end()) {
+                const auto current = users ? std::to_string(device->preferred_user_id) : device->preferred_profile_id;
+                const auto option = std::find(request.item_values.begin(), request.item_values.end(), current);
+                if (option != request.item_values.end())
+                    request.index = static_cast<int>(option - request.item_values.begin());
+            }
+        } else if (row.overlay_next_command && std::string_view(row.overlay_next_command) == "HANDOFF_TO") {
+            request.label = "Choose the connected replacement";
+            if (!service_ || !handoff_picker_items(service_->fetch_request(chain_.fetch_request).body, request)) {
+                chain_ = Chain{}; overlay_row_ = nullptr;
+                show_toast("No replacement controller is ready.");
+                return;
+            }
+        } else if (row.picker_source == PickerSource::controller_rules) {
             request.label = "Saved output type (not active in games)";
             for (const char *type : {"ds4", "ds5", "psvr2_left", "psvr2_right"}) {
                 request.items.emplace_back(ServiceSnapshot::controller_output_label(type));
@@ -1568,7 +1656,15 @@ void ToolboxUi::open_chain_next(hui::ui::Feedback &feedback)
         /* Seed with the first modal's choice (the name being renamed), so the
          * player edits the current name rather than retyping it. */
         request.max_length = static_cast<int>(row.overlay_max_length);
-        request.text = chain_.first.label;
+        if (row.picker_source == PickerSource::bluetooth_paired && service_) {
+            const auto paired = service_->read().bluetooth_paired;
+            const auto device = std::find_if(paired.begin(), paired.end(), [&](const auto &item) {
+                return item.device == chain_.first.item_value;
+            });
+            if (device != paired.end()) request.text = device->nickname;
+        } else {
+            request.text = chain_.first.label;
+        }
         break;
     case OverlayKind::keybinder:
     {
@@ -1629,7 +1725,10 @@ void ToolboxUi::finish_chain(const Row &row, const OverlayResult &second,
      * the first's choice is carried alongside so the row's single
      * overlay_command can name both. */
     OverlayResult merged = second;
-    merged.parent_label = row.picker_source == PickerSource::controller_rules
+    merged.parent_label = (row.picker_command &&
+        std::string_view(row.picker_command) == "HANDOFF_FROM") ||
+        row.picker_source == PickerSource::controller_rules ||
+        row.picker_source == PickerSource::bluetooth_paired
         ? chain_.first.item_value : chain_.first.label;
     apply_overlay_result(row, merged, feedback);
     // The real keybinder reports changes without closing. Its source/parent
@@ -1984,9 +2083,18 @@ void ToolboxUi::update(const hui::InputFrame &input, float dt, hui::ui::Feedback
                 request.items.push_back(ServiceSnapshot::controller_rule_label(rule)); request.item_values.push_back(rule.id);
             }
         } else if (valid && selected->picker_source == PickerSource::bluetooth_paired) {
+            const std::string_view command = selected->overlay_command ? selected->overlay_command : "";
+            request.label = command == "BLUETOOTH_DISCONNECT" ? "Choose a connected controller" :
+                            "Choose a saved controller";
             for (const auto &device : ServiceSnapshot::parse_bluetooth_paired(fetch.body)) {
-                request.items.push_back(device.label); request.item_values.push_back(device.address);
+                if (command == "BLUETOOTH_DISCONNECT" && !device.connected) continue;
+                if (command != "BLUETOOTH_FORGET" && device.device.size() != 32) continue;
+                request.items.push_back(device.label + (device.connected ? " · Connected" : " · Saved"));
+                request.item_values.push_back(device.device);
             }
+        } else if (valid && selected->picker_command && std::string_view(selected->picker_command) == "HANDOFF_FROM") {
+            request.label = "Choose the current player's controller";
+            valid = handoff_picker_items(fetch.body, request);
         } else if (valid) {
             const auto array = json_raw_value(fetch.body, selected->picker_key ? selected->picker_key : "items");
             valid = !array.empty() && array.front() == '[';
@@ -2172,11 +2280,13 @@ void ToolboxUi::update(const hui::InputFrame &input, float dt, hui::ui::Feedback
         if(!toast_text_.empty()) { lines.push_back("Last result"); lines.push_back(toast_text_); lines.push_back(""); }
         for (const auto &f : task_.facts) { lines.push_back(f.label); lines.push_back("  " + f.value); lines.push_back(""); }
         for (const auto &item : task_.items) { lines.push_back(item.title); lines.push_back("  " + item.detail); lines.push_back(""); }
-        show_reader(task_.scene == TaskScene::setup ? "Setup mapping review" : std::string(section().name) + " details",
+        const auto title = task_.stick_calibration ? "Stick calibration" :
+            task_.scene == TaskScene::setup ? "Setup mapping review" : std::string(section().name) + " details";
+        show_reader(title,
                     std::move(lines), feedback);
         return;
     }
-    if (!setup_capture_ && input.is_pressed(Action::menu)) {
+    if (!setup_capture_ && !task_.stick_calibration && input.is_pressed(Action::menu)) {
         tools_open_ = !tools_open_; tool_index_ = 0;
         feedback.play(Cue::select); return;
     }
@@ -2200,7 +2310,8 @@ void ToolboxUi::update(const hui::InputFrame &input, float dt, hui::ui::Feedback
          * Cancel row keeps confirm in every capture, so a guide can always be
          * abandoned from the pad instead of only by its timeout. */
         const auto focused_command = rows > 0 && row().command ? std::string_view(row().command) : std::string_view{};
-        const bool stop_row = focused_command == "SETUP_CANCEL" || focused_command == "SETUP_TRACE_STOP";
+        const bool stop_row = focused_command == "SETUP_CANCEL" || focused_command == "SETUP_TRACE_STOP" ||
+                              focused_command == "CALIBRATION_CANCEL";
         const bool activate = confirm &&
             (!setup_capture_blocks_confirm(service.setup_json) || stop_row);
         if (activate && UpdateScreen::handles(focused_command))
@@ -2301,8 +2412,16 @@ void ToolboxUi::update(const hui::InputFrame &input, float dt, hui::ui::Feedback
                 (!toggle_key(chosen.command_argument) ||
                  (action_runtime_generation_ != 0 && action_runtime_age_ <= 5.0f)));
             const auto activation = row_actions_.press(input, chosen, service, fresh,
-                [this, &chosen](const char *command, const char *argument, unsigned timeout) {
+                [this, &chosen, &service](const char *command, const char *argument, unsigned timeout) {
                     if (!service_) return false;
+                    if (std::string_view(command) == "CALIBRATION_SAVE") {
+                        const auto calibration = json_raw_value(service.setup_json, "calibration");
+                        const auto raw = json_raw_value(calibration, "review_token");
+                        if (raw.size() < 3 || raw.size() > 22 || raw.front() != '"' || raw.back() != '"') return false;
+                        const std::string token(raw.substr(1, raw.size() - 2));
+                        if (token.find_first_not_of("0123456789") != std::string::npos) return false;
+                        return service_->queue_command(command, token.c_str(), timeout);
+                    }
                     if (std::string_view(command) == "SETUP_SAVE") {
                         setup_save_request_ = service_->queue_fetch_request(command, argument, timeout);
                         return setup_save_request_ != 0;

@@ -142,7 +142,7 @@ enum class ReaderKind
 enum class PickerSource
 {
     detail,           // the row's own detail lines (default)
-    bluetooth_paired, // BLUETOOTH_STATUS "paired", one option per address
+    bluetooth_paired, // BLUETOOTH_STATUS "paired", one option per saved controller
     fetch,            // a command's reply, read by picker_command/picker_key
     controller_rules, // fresh CONTROLLERS IDs, never retained last-good options
     setup_sources,    // fresh identified DEVICES input, with connection token

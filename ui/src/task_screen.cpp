@@ -14,8 +14,11 @@ TaskPage build_task_page(std::size_t page, const Section &catalog,
     // tile. The focused tools view supplies its description independently.
     result.more.clear();
     for (std::size_t i = 0; i < catalog.rows.size(); ++i) {
-        if (!task_actionable(catalog.rows[i])) continue;
-        result.more.push_back({i, catalog.rows[i].label});
+        const auto &row = catalog.rows[i];
+        if (!task_actionable(row)) continue;
+        // The calibration actions follow the current service-reported stage.
+        if (row.command && std::string_view(row.command).starts_with("CALIBRATION_")) continue;
+        result.more.push_back({i, row.label});
     }
     return result;
 }

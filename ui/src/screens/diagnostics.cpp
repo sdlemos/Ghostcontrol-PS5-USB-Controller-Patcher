@@ -47,6 +47,9 @@ Section build_screen_diagnostics()
                 {"Etapas da conexão", "", "Veja o que a Toolbox confirmou para cada controle.",
                  RowState::action, {}, LiveSource::none, nullptr, nullptr, LiveSource::none,
                  OverlayKind::none, 0.0f, 0.0f, 0.0f, 0.0f, nullptr, nullptr, {}, ReaderKind::connection_checks},
+                {.label="Export support report", .value="",
+                 .note="Save controller models and diagnostic steps without account or pairing data.",
+                 .state=RowState::action, .command="DIAGNOSTICS_EXPORT"},
                 /* The reader rows open a panel rather than reading a value;
                  * RowState::action tags them OPEN so they never look like a
                  * measurement. The reader's lines come from a fetched

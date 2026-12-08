@@ -66,15 +66,15 @@ class ServiceSnapshot
         // Observed by the owning app's frame thread, never inferred from VDA slots.
         std::string native_pad_json;
 
-        /* The paired devices parsed from the last BLUETOOTH_STATUS reply.
-         * `address` is the exact uppercase string BLUETOOTH_FORGET takes;
-         * `label` is the '<kind> - <ADDRESS>' a picker row shows. The list is
-         * replaced whole on every good fetch and kept across a failed one, so
-         * it behaves like the raw bluetooth_json beside it. */
+        /* The saved devices parsed from the last BLUETOOTH_STATUS reply. */
         struct PairedDevice
         {
-            std::string address;
+            std::string device;
             std::string label;
+            std::string nickname;
+            std::string preferred_profile_id;
+            uint32_t preferred_user_id = 0;
+            bool connected = false;
         };
         std::vector<PairedDevice> bluetooth_paired;
     };
@@ -92,15 +92,8 @@ class ServiceSnapshot
     /** The latest view. Cheap enough to call every frame. */
     View read() const;
 
-    /** The paired devices in a BLUETOOTH_STATUS reply, parsed into an address
-     *  and the '<kind> - <ADDRESS>' label a picker shows.
-     *
-     *  The full fetch calls this so the polled view carries the list; it is
-     *  public so the snapshot harness can build the same list from its fixed
-     *  JSON without starting a worker. One parser, so the harness and the app
-     *  cannot drift. An empty reply yields no devices -- never a placeholder
-     *  entry. Malformed, noncanonical (uppercase XX:XX:XX:XX:XX:XX) or
-     *  duplicate address metadata rejects the whole list, never a subset. */
+    /** Parses device selectors and display metadata from BLUETOOTH_STATUS.
+     *  A malformed or ambiguous list has no actionable subset. */
     static std::vector<View::PairedDevice> parse_bluetooth_paired(std::string_view bluetooth_json);
 
     struct ControllerRule { std::string id, output_type; };
@@ -275,6 +268,7 @@ class ServiceSnapshot
     std::map<unsigned long long, Fetch> fetch_requests_;
     unsigned long long next_fetch_request_ = 0;
     std::string live_input_;
+    bool calibration_active_ = false;
     std::string native_poll_, native_ack_;
     NativeExchange native_exchange_;
     std::deque<std::string> toasts_;

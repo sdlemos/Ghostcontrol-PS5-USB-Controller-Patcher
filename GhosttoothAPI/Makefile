@@ -94,6 +94,9 @@ SOURCES := \
 	$(SRC)/audio/gc_audio_codec.c \
 	$(SRC)/audio/gc_audio_controls.c \
 	$(SRC)/gc_file_safety.c \
+	$(SRC)/gc_title_pause.c \
+	$(SRC)/gc_support_report.c \
+	$(SRC)/gc_stick_calibration.c \
 	$(SRC)/gc_service_inject.c \
 	$(SRC)/gc_update.c \
 	$(SRC)/gc_update_policy.c \
@@ -150,7 +153,7 @@ CFLAGS := -std=c11 -D_DEFAULT_SOURCE= -Wall -Wextra -Wshadow -Werror -O2 -fPIC \
 # Resident updater needs curl + TLS stack against the public GitHub releases API.
 LDFLAGS := -Wl,--gc-sections,--build-id=sha1 -L$(PS5_PAYLOAD_SDK)/target/lib -L$(PORTS)/lib \
 	-lScePad -lSceUserService -lSceNotification -lkernel -lkernel_sys -ldl \
-	-lcurl -lssl -lcrypto -lpsl -lzstd -lminizip -lz -ljson-c -lpthread -lm
+	-lSceSystemService -lcurl -lssl -lcrypto -lpsl -lzstd -lminizip -lz -ljson-c -lpthread -lm
 
 # Host regression tests. The `test` target below deploys to the console.
 .PHONY: host-routing-test

@@ -447,6 +447,7 @@ static void on_advert(host_t *h, const uint8_t *r, int n)
 
     bond = known_pad(h, type, addr);
     if (bond) {
+        if (now_ms() < bond->reconnect_after) return;
         for (i = 0; i < HOST_MAX_PADS; i++)
             if (h->links[i].used && h->links[i].le &&
                 memcmp(link_id_addr(&h->links[i]), bond->addr, 6) == 0) return;
@@ -500,7 +501,7 @@ void le_on_meta(host_t *h, const unsigned char *ev, int len)
         if (len < 12) break;
         l = link_by_addr(h, ev + 6);
         if (!l || !l->le || l->connected) break;
-        if (h->closing) {
+        if (h->closing || l->forgotten) {
             if (ev[1] != 0) { l->remote_pending = 0; link_free(h, l); break; }
             if (!l->connected) {
                 l->remote_pending = 0; l->connected = 1;

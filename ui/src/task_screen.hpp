@@ -36,6 +36,7 @@ struct TaskPage {
     float progress = -1.0f; // measured only; -1 means no determinate progress
     std::vector<TaskButton> buttons;
     std::vector<TaskButton> more;
+    bool stick_calibration = false;
 };
 using TaskRead = std::function<std::string(const Row &)>;
 

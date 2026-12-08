@@ -9,7 +9,12 @@
  * one thread; only the request flags and the status cache cross threads, both
  * under the engine lock.
  */
+#ifndef __PROSPERO__
 #define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #include "gc_bt.h"
 
 #include "host.h"
@@ -33,6 +38,14 @@ extern const char *log_release_blocker(void) __attribute__((weak));
 typedef struct { int pending; GcBtOrigin origin; pad_output out; } GcBtOutReq;
 
 enum { BT_TRYING, BT_READY, BT_FAILED, BT_STOPPED };
+enum { DEVICE_FORGET, DEVICE_DISCONNECT, DEVICE_PREFERENCE };
+enum { REQUEST_FREE, REQUEST_QUEUED, REQUEST_RUNNING, REQUEST_DONE, REQUEST_DETACHED };
+typedef struct {
+    int state, action, result;
+    unsigned fields;
+    unsigned char addr[6];
+    GcBtPreference preference;
+} GcBtDeviceReq;
 #define BT_OPEN_TRIES   5
 #define BT_RETRY_MS  3000
 #define BT_PAIR_SECONDS 60
@@ -56,6 +69,9 @@ struct GcBt {
     int             log_owned;
     int             attempt;
     long            next_try;
+    int             offline_saved_loaded;
+    int             offline_saved_count;
+    host_paired_info offline_saved[GC_BT_DB_MAX];
 
     /* shared, guarded by lock */
     _Atomic int     stop;
@@ -64,8 +80,7 @@ struct GcBt {
     char            reason[200];
     int             req_pair_seconds;
     int             req_retry;
-    int             req_forget;
-    unsigned char   req_forget_addr[6];
+    GcBtDeviceReq    req_device;
     int             virtual_live[GC_BT_MAX_PADS];
     GcBtOutReq      req_out[GC_BT_MAX_PADS];
 
@@ -110,6 +125,7 @@ static void fill_controller(GcBtController *c, const pad_info *info)
     c->le = info->le;
     c->instance_transport = info->instance_transport;
     c->instance_proof = info->instance_proof;
+    c->preference = info->preference;
     if (info->profile)
         snprintf(c->profile, sizeof c->profile, "%s", info->profile);
     if (info->hid_desc && info->hid_desc_len > 0) {
@@ -172,6 +188,9 @@ static void reconcile_controller(GcBt *bt, int slot)
     GcBtOrigin captured = copy_origin(&origin);
     if (!is_admitted(bt, slot, &captured)) return;
     fill_controller(&current, &info);
+    /* Apply saved user/profile on the next connection. Live property
+     * reconciliation must not replace a user's active assignment. */
+    current.preference = bt->metadata[slot].preference;
     if (!memcmp(&current, &bt->metadata[slot], sizeof current)) return;
     bt->metadata[slot] = current;
     if (bt->ops.ready && bt->ops.ready(bt->ops.ud, slot, &captured, &current) != 0) {
@@ -406,23 +425,15 @@ static void engine_service_requests(GcBt *bt)
         }
         bt->release_error = NULL;
     }
-    int pair = 0, forget = 0, enabled;
-    unsigned char forget_addr[6];
+    int pair = 0, enabled;
     GcBtOutReq out_req[GC_BT_MAX_PADS];
 
     pthread_mutex_lock(&bt->lock);
     enabled = bt->enabled;
-    /* Pair/forget are host operations. Keep them queued while the radio is
-     * still opening so a Toolbox request is not discarded before a host
-     * exists. */
+    /* Keep pairing queued while the radio is opening. */
     if (bt->host && bt->req_pair_seconds > 0) {
         pair = bt->req_pair_seconds;
         bt->req_pair_seconds = 0;
-    }
-    if (bt->host && bt->req_forget) {
-        forget = 1;
-        memcpy(forget_addr, bt->req_forget_addr, 6);
-        bt->req_forget = 0;
     }
     for (int i = 0; i < GC_BT_MAX_PADS; ++i) {
         out_req[i] = bt->req_out[i];
@@ -439,7 +450,6 @@ static void engine_service_requests(GcBt *bt)
             return;
         }
         bt->req_pair_seconds = 0;
-        bt->req_forget = 0;
         pthread_mutex_unlock(&bt->lock);
         if (bt->host) {
             capture_radio(bt);
@@ -460,8 +470,6 @@ static void engine_service_requests(GcBt *bt)
         bt->next_try = 0;
         set_state(bt, BT_TRYING, "");
     }
-    if (bt->host && forget)
-        (void)host_forget(bt->host, forget_addr);
     if (bt->host && pair)
         (void)host_pair(bt->host, pair);
     if (bt->host)
@@ -475,6 +483,61 @@ static void engine_service_requests(GcBt *bt)
 }
 
 /* ---- status cache -------------------------------------------------------- */
+
+static void new_device_selector(char out[GC_BT_DEVICE_MAX])
+{
+    unsigned char random[16];
+    static const char hex[] = "0123456789abcdef";
+#ifdef __PROSPERO__
+    arc4random_buf(random, sizeof random);
+#else
+    if (getentropy(random, sizeof random) != 0) return;
+#endif
+    for (size_t i = 0; i < sizeof random; ++i) {
+        out[2 * i] = hex[random[i] >> 4];
+        out[2 * i + 1] = hex[random[i] & 15];
+    }
+    out[2 * sizeof random] = '\0';
+}
+
+static void snapshot_saved(GcBt *bt, GcBtStatus *s, int radio_open)
+{
+    int count;
+    if (radio_open) {
+        bt->offline_saved_loaded = 0;
+        count = host_paired_count(bt->host);
+    } else {
+        if (!bt->offline_saved_loaded) {
+            bt->offline_saved_count = host_saved_list(bt->db_path, bt->offline_saved, GC_BT_DB_MAX);
+            bt->offline_saved_loaded = 1;
+        }
+        count = bt->offline_saved_count;
+    }
+    for (int i = 0; i < count && s->paired_count < GC_BT_DB_MAX; ++i) {
+        host_paired_info info;
+        if (radio_open) {
+            if (!host_paired_get(bt->host, i, &info)) break;
+        } else {
+            info = bt->offline_saved[i];
+        }
+        const int dst = s->paired_count++;
+        memcpy(s->paired[dst].addr, info.addr, 6);
+        s->paired[dst].vid = info.vid;
+        s->paired[dst].pid = info.pid;
+        s->paired[dst].le = info.le;
+        s->paired[dst].connected = info.connected;
+        s->paired[dst].preference = info.preference;
+        /* This is the sole snapshot writer. Selectors remain stable for the
+         * current service run and never encode the Bluetooth address. */
+        for (int prev = 0; prev < bt->snap.paired_count; ++prev) {
+            if (memcmp(bt->snap.paired[prev].addr, info.addr, 6) == 0) {
+                memcpy(s->paired[dst].device, bt->snap.paired[prev].device, GC_BT_DEVICE_MAX);
+                break;
+            }
+        }
+        if (!s->paired[dst].device[0]) new_device_selector(s->paired[dst].device);
+    }
+}
 
 static void engine_refresh_snapshot(GcBt *bt)
 {
@@ -516,19 +579,9 @@ static void engine_refresh_snapshot(GcBt *bt)
     s.diag.radio_open = radio_open;
     s.diag.at_sample_ms = now_ms();
 
+    snapshot_saved(bt, &s, radio_open);
     if (radio_open) {
         s.pairing = host_pairing_left(bt->host);
-        int n = host_paired_count(bt->host);
-        for (int i = 0; i < n && s.paired_count < GC_BT_DB_MAX; ++i) {
-            host_paired_info pi;
-            if (!host_paired_get(bt->host, i, &pi)) break;
-            memcpy(s.paired[s.paired_count].addr, pi.addr, 6);
-            s.paired[s.paired_count].vid = pi.vid;
-            s.paired[s.paired_count].pid = pi.pid;
-            s.paired[s.paired_count].le = pi.le;
-            s.paired[s.paired_count].connected = pi.connected;
-            ++s.paired_count;
-        }
         for (int slot = 0; slot < GC_BT_MAX_PADS; ++slot) {
             pad_info info;
             pad_state st;
@@ -560,6 +613,40 @@ static void engine_refresh_snapshot(GcBt *bt)
     pthread_mutex_unlock(&bt->lock);
 }
 
+static void engine_service_device(GcBt *bt)
+{
+    pthread_mutex_lock(&bt->lock);
+    if (bt->req_device.state != REQUEST_QUEUED) {
+        pthread_mutex_unlock(&bt->lock);
+        return;
+    }
+    const GcBtDeviceReq request = bt->req_device;
+    bt->req_device.state = REQUEST_RUNNING;
+    pthread_mutex_unlock(&bt->lock);
+
+    int ok = 0;
+    if (!bt->release_error && !bt->retained_hci_owned) {
+        const GcBtPreference *preference = &request.preference;
+        const unsigned char *addr = request.addr;
+        if (bt->host) {
+            if (request.action == DEVICE_FORGET) ok = host_forget(bt->host, addr);
+            if (request.action == DEVICE_DISCONNECT) ok = host_disconnect(bt->host, addr);
+            if (request.action == DEVICE_PREFERENCE)
+                ok = host_set_preference(bt->host, addr, preference, request.fields);
+        } else if (request.action != DEVICE_DISCONNECT) {
+            if (request.action == DEVICE_FORGET) preference = NULL;
+            ok = host_saved_update(bt->db_path, addr, preference, request.fields);
+            bt->offline_saved_loaded = 0;
+        }
+    }
+    engine_refresh_snapshot(bt);
+
+    pthread_mutex_lock(&bt->lock);
+    bt->req_device.result = ok ? 0 : -1;
+    bt->req_device.state = bt->req_device.state == REQUEST_DETACHED ? REQUEST_FREE : REQUEST_DONE;
+    pthread_mutex_unlock(&bt->lock);
+}
+
 /* ---- thread -------------------------------------------------------------- */
 
 static void *engine_thread(void *arg)
@@ -567,6 +654,7 @@ static void *engine_thread(void *arg)
     GcBt *bt = arg;
     while (!bt->stop) {
         engine_service_requests(bt);
+        engine_service_device(bt);
         int enabled;
         int state;
         pthread_mutex_lock(&bt->lock);
@@ -747,7 +835,13 @@ int gc_bt_retry(GcBt *bt)
 static int parse_addr(const char *text, unsigned char addr[6])
 {
     unsigned v[6];
-    if (!text) return 0;
+    if (!text || strlen(text) != 17) return 0;
+    for (size_t i = 0; i < 17; ++i) {
+        const char c = text[i];
+        if (i % 3 == 2 ? c != ':' :
+            !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            return 0;
+    }
     if (sscanf(text, "%02x:%02x:%02x:%02x:%02x:%02x",
                &v[5], &v[4], &v[3], &v[2], &v[1], &v[0]) != 6)
         return 0;
@@ -755,15 +849,67 @@ static int parse_addr(const char *text, unsigned char addr[6])
     return 1;
 }
 
-int gc_bt_forget(GcBt *bt, const char *addr)
+static int request_device(GcBt *bt, int action, const char *device,
+                          const GcBtPreference *preference, unsigned fields)
 {
-    unsigned char a[6];
-    if (!bt || atomic_load(&bt->stop) || !parse_addr(addr, a)) return -1;
+    if (!bt || !device || !*device || atomic_load(&bt->stop)) return -1;
+    unsigned char legacy[6];
+    const int legacy_forget = action == DEVICE_FORGET && parse_addr(device, legacy);
     pthread_mutex_lock(&bt->lock);
-    memcpy(bt->req_forget_addr, a, 6);
-    bt->req_forget = 1;
+    int selected = -1;
+    if (bt->req_device.state == REQUEST_FREE) {
+        for (int i = 0; i < bt->snap.paired_count; ++i) {
+            if (strcmp(device, bt->snap.paired[i].device) == 0 ||
+                (legacy_forget && memcmp(legacy, bt->snap.paired[i].addr, 6) == 0)) {
+                selected = i;
+                break;
+            }
+        }
+    }
+    if (selected < 0 || (action == DEVICE_DISCONNECT && !bt->snap.paired[selected].connected)) {
+        pthread_mutex_unlock(&bt->lock);
+        return -1;
+    }
+    bt->req_device = (GcBtDeviceReq){.state = REQUEST_QUEUED, .action = action, .fields = fields};
+    memcpy(bt->req_device.addr, bt->snap.paired[selected].addr, 6);
+    if (preference) bt->req_device.preference = *preference;
     pthread_mutex_unlock(&bt->lock);
-    return 0;
+
+    const long deadline = now_ms() + 1200;
+    for (;;) {
+        pthread_mutex_lock(&bt->lock);
+        const int state = bt->req_device.state;
+        if (state == REQUEST_DONE) {
+            const int result = bt->req_device.result;
+            bt->req_device.state = REQUEST_FREE;
+            pthread_mutex_unlock(&bt->lock);
+            return result;
+        }
+        if (atomic_load(&bt->stop) || now_ms() >= deadline) {
+            bt->req_device.state = state == REQUEST_RUNNING ? REQUEST_DETACHED : REQUEST_FREE;
+            pthread_mutex_unlock(&bt->lock);
+            return state == REQUEST_RUNNING ? 1 : -1;
+        }
+        pthread_mutex_unlock(&bt->lock);
+        sleep_ms(4);
+    }
+}
+
+int gc_bt_forget(GcBt *bt, const char *device)
+{
+    return request_device(bt, DEVICE_FORGET, device, NULL, 0);
+}
+
+int gc_bt_disconnect(GcBt *bt, const char *device)
+{
+    return request_device(bt, DEVICE_DISCONNECT, device, NULL, 0);
+}
+
+int gc_bt_set_preference(GcBt *bt, const char *device,
+                         const GcBtPreference *preference, unsigned fields)
+{
+    if (!preference || !fields) return -1;
+    return request_device(bt, DEVICE_PREFERENCE, device, preference, fields);
 }
 
 void gc_bt_snapshot(GcBt *bt, GcBtStatus *out)

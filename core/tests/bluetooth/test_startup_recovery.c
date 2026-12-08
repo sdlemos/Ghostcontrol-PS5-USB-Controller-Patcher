@@ -54,6 +54,10 @@ int host_pad_get_qualified(host_t *h, int slot, host_origin *origin, pad_info *i
 }
 int host_pairing_left(const host_t *host) { (void)host; return 0; }
 int host_paired_count(const host_t *host) { (void)host; return 0; }
+int host_saved_list(const char *path, host_paired_info *out, int capacity)
+{
+    (void)path; (void)out; (void)capacity; return 0;
+}
 
 static int saved_bonds;
 int host_has_saved_bonds(const char *path)

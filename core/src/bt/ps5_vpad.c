@@ -151,6 +151,7 @@ typedef struct {
     int remove_when_found;      /* removed while being identified */
     int32_t handle;
     int32_t target_user;        /* selected once before this creation attempt */
+    uint32_t preferred_user;    /* optional saved Bluetooth user */
     uint64_t dev;
     uint32_t reject_count;      /* consecutive InsertData refusals (prompt rejects are transient) */
     int insert_confirmed;       /* first accepted InsertData, reset per virtual device */
@@ -700,6 +701,13 @@ static int32_t main_user(void)
 
 static int32_t slot_user(int slot, const char **reason)
 {
+    const uint32_t saved = g_slot[slot].preferred_user;
+    if (saved && saved != UINT32_MAX) {
+        int32_t users[4] = {-1, -1, -1, -1};
+        if (sceUserServiceGetLoginUserIdList(users) == 0)
+            for (size_t i = 0; i < sizeof users / sizeof users[0]; ++i)
+                if ((uint32_t)users[i] == saved) return users[i];
+    }
     char path[48], want[40];
     snprintf(path, sizeof path, "/data/ghosttooth/bind_user_%d", slot + 1);
     const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
@@ -890,6 +898,11 @@ int vpad_add_is_quarantined(int slot)
 
 int vpad_add(int slot)
 {
+    return vpad_add_preferred(slot, 0);
+}
+
+int vpad_add_preferred(int slot, uint32_t user_id)
+{
     if (!g_ready || slot < 0 || slot >= HOST_MAX_PADS) {
 #if GC_VPAD_TEST_TRACE
         log_line("GH5_VDA_R6 queue refused slot=%d backend_ready=%d range_ok=%d",
@@ -917,6 +930,7 @@ int vpad_add(int slot)
     g_slot[slot].st = VP_QUEUED;
     g_slot[slot].handle = -1;
     g_slot[slot].add_attempted = 0;
+    g_slot[slot].preferred_user = user_id;
 #if GC_VPAD_TEST_TRACE
     g_trace_last_quarantine_notice[slot] = 0;
     log_line("GH5_VDA_R6 queued slot=%d; AddDevice has NOT been called yet", slot);
@@ -1221,6 +1235,13 @@ int vpad_live(int slot)
     return slot >= 0 && slot < HOST_MAX_PADS && g_slot[slot].st == VP_READY;
 }
 
+int vpad_slot_unused(int slot)
+{
+    if (slot < 0 || slot >= HOST_MAX_PADS) return 0;
+    return g_slot[slot].st == VP_FREE ||
+           (g_slot[slot].st == VP_FAILED && !g_slot[slot].add_attempted);
+}
+
 /* PR34 4fcb1fb read-back, opt-in ONLY. The header is host-tested, but the
  * callable API and Bluetooth output are not validated on user's firmware. */
 #if GC_VPAD_RUMBLE_READBACK
@@ -1236,13 +1257,13 @@ int vpad_rumble(int slot, uint8_t *strong, uint8_t *weak)
 }
 #endif
 
-void vpad_update(int slot, const pad_state *st)
+int vpad_update(int slot, const pad_state *st)
 {
     ScePadData d;
     struct timespec ts;
     int i;
 
-    if (!vpad_live(slot)) return;
+    if (!vpad_live(slot)) return 0;
     memset(&d, 0, sizeof d);
     d.buttons = st->buttons;
     d.lx = st->lx;
@@ -1310,6 +1331,7 @@ void vpad_update(int slot, const pad_state *st)
                 g_slot[slot].reject_count = 0;
             }
         }
+        return ir == 0;
     }
 }
 

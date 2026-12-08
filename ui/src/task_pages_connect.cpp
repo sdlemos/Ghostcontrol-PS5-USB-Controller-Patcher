@@ -94,6 +94,19 @@ TaskPage controllers_task(const Section &catalog, const ServiceSnapshot::View &v
     }
     task_button(page, catalog, "Refresh devices", "Refresh devices");
     task_button(page, catalog, "Virtual controller type", "Choose output");
+    if (json_raw_value(json_raw_value(view.status_json, "capabilities"), "controller_handoff") == "true") {
+        const JsonReply options(json_raw_value(view.status_json, "output_options"));
+        if (options.is_true("handoff_pending")) {
+            page.status = "Applying controller change";
+            page.tone = TaskTone::busy;
+        } else if (!options.string_field("handoff_error").empty()) {
+            page.status = "Controller change failed";
+            page.detail = options.string_field("handoff_error");
+            page.tone = TaskTone::warning;
+        }
+        task_button(page, catalog, "Switch controller for player", "Switch player controller");
+        task_button(page, catalog, "Set backup controller", "Set backup controller");
+    }
     return page;
 }
 
@@ -104,7 +117,7 @@ TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
     page.scene = TaskScene::setup;
     page.eyebrow = "Controller setup";
     page.title = "Set up your controller";
-    page.lead = "Plug in your controller, choose it, then follow the button prompts.";
+    page.lead = "Choose a controller for guided mapping or stick calibration.";
     /* The four steps are the wizard's real states. Their labels are filled from
      * what the service reports at that moment (the control it is asking for,
      * the draft it already holds), page.step moves only on SETUP_STATUS, and
@@ -135,6 +148,57 @@ TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
         return page;
     }
     const bool active = json_raw_value(view.setup_json, "active") == "true";
+    const auto calibration = json_raw_value(view.setup_json, "calibration");
+    const auto calibration_stage = text(calibration, "stage");
+    const bool can_calibrate = json_raw_value(calibration, "available") == "true";
+    if (active && (calibration_stage == "center" || calibration_stage == "range" ||
+                   calibration_stage == "review")) {
+        page.stick_calibration = true;
+        page.eyebrow = "Stick calibration";
+        page.title = "Calibrate your sticks";
+        page.lead = "Measure rest drift and full travel, then compare the correction before saving.";
+        page.steps = {"Release both sticks", "Measure full travel", "Compare and save"};
+        page.detail = text(calibration, "message");
+        const auto selected = text(view.setup_json, "path");
+        if (!selected.empty()) page.facts.push_back({"Selected controller", selected});
+        if (can_calibrate) {
+            for (const auto &axis : {TaskFact{"Left X", text(calibration, "lx")},
+                                    TaskFact{"Left Y", text(calibration, "ly")},
+                                    TaskFact{"Right X", text(calibration, "rx")},
+                                    TaskFact{"Right Y", text(calibration, "ry")}}) {
+                if (!axis.value.empty()) page.items.push_back({axis.label, axis.value});
+            }
+        }
+        if (calibration_stage == "center") {
+            const bool ready = can_calibrate && json_raw_value(calibration, "center_ready") == "true";
+            page.status = ready ? "Stick centers measured" : "Release both sticks";
+            page.tone = ready ? TaskTone::good : TaskTone::busy;
+            if (page.detail.empty()) page.detail = "Let both sticks rest until the readings settle.";
+            if (ready) task_button(page, catalog, "Measure stick range", "Measure full travel");
+        } else if (calibration_stage == "range") {
+            const bool ready = can_calibrate && json_raw_value(calibration, "range_ready") == "true";
+            page.step = 1;
+            page.status = "Rotate both sticks to their limits";
+            page.tone = ready ? TaskTone::good : TaskTone::busy;
+            if (page.detail.empty())
+                page.detail = "Move each stick all the way around its outer edge. Select Review when you have reached every direction.";
+            if (ready) task_button(page, catalog, "Review calibration", "Review calibration");
+        } else {
+            page.step = 2;
+            page.status = "Compare before and after";
+            page.tone = TaskTone::good;
+            if (page.detail.empty())
+                page.detail = "Move the sticks to preview. The measured rest band becomes neutral, and the measured endpoints become full travel.";
+            if (can_calibrate && !text(calibration, "review_token").empty())
+                task_button(page, catalog, "Save calibration", "Save calibration");
+        }
+        if (!can_calibrate) {
+            page.status = "Calibration unavailable";
+            page.tone = TaskTone::warning;
+        }
+        task_button(page, catalog, "Cancel calibration", "Cancel calibration");
+        return page;
+    }
     const auto trace = json_raw_value(view.setup_json, "trace_active");
     const bool tracing = trace == "true";
     // Review only draft data actually supplied by SETUP_STATUS. PROFILE_GET
@@ -213,7 +277,7 @@ TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
         if (page.detail.empty())
             page.detail = can_edit
                 ? "A plugged controller already has a profile. Choose it to edit that profile."
-                : "Plug the controller in with USB, then choose it. Setup opens a draft profile for that input.";
+                : "Connect a controller by USB or Bluetooth, then choose it to start setup.";
         task_button(page, catalog, "Choose controller", can_edit ? "Edit controller" : "Choose controller");
         return page;
     }
@@ -263,6 +327,13 @@ TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
         if (preview) task_button(page, catalog, "Save", "Save mappings");
         task_button(page, catalog, "Start", "Start guided");
         if (!preview) task_button(page, catalog, "Save", "Save mappings");
+        if (can_calibrate) task_button(page, catalog, "Calibrate sticks", "Calibrate sticks");
+        else if (!calibration.empty()) {
+            const auto why = text(calibration, "message");
+            page.detail += why.empty()
+                ? " Stick calibration requires an individually identified Bluetooth Classic controller."
+                : " " + why;
+        }
         task_button(page, catalog, "Cancel", "Cancel");
         if (trace == "true") task_button(page, catalog, "Parar gravação", "Parar gravação");
         if (trace == "false") task_button(page, catalog, "Gravar comandos", "Gravar comandos");
@@ -297,13 +368,8 @@ TaskPage bluetooth_task(const Section &catalog, const ServiceSnapshot::View &vie
     page.facts.push_back({"Paired", reading(catalog, read, LiveSource::paired_count)});
     page.facts.push_back({"Connected to Ghostcontrol", reading(catalog, read, LiveSource::connected_count)});
     unsigned long long seconds = 0;
-    // Forget needs something to forget: its picker is fed by the saved device
-    // list, so an empty list would offer a verb with nothing behind it and the
-    // row stays in Tools until one is saved.
-    const bool forgettable = !view.bluetooth_paired.empty();
-    auto forget = [&] {
-        if (forgettable) task_button(page, catalog, "Forget", "Forget controller");
-    };
+    const bool saved_controls = json_raw_value(json_raw_value(view.status_json, "capabilities"),
+                                               "bluetooth_saved_controls") == "true";
     if (positive_seconds(json_raw_value(view.bluetooth_json, "pairing"), seconds)) {
         page.status = "Searching for a controller";
         page.tone = TaskTone::busy;
@@ -311,12 +377,10 @@ TaskPage bluetooth_task(const Section &catalog, const ServiceSnapshot::View &vie
         // Pair stays available either way, so a search that found nothing can
         // be restarted from the pad instead of only from Tools.
         task_button(page, catalog, "Pair", "Pair controller");
-        forget();
     } else if (state == "failed") {
         page.status = "Radio failed";
         page.tone = TaskTone::warning;
         task_button(page, catalog, "Try again", "Retry radio");
-        forget();
     } else if (state == "trying") {
         page.status = "Opening the radio";
         page.tone = TaskTone::busy;
@@ -324,10 +388,20 @@ TaskPage bluetooth_task(const Section &catalog, const ServiceSnapshot::View &vie
         page.status = state == "ready" ? "Radio ready" : state == "stopped" ? "Radio off" : state;
         page.tone = state == "ready" ? TaskTone::good : TaskTone::quiet;
         task_button(page, catalog, "Pair", "Pair controller");
-        forget();
     }
-    for (const auto &device : view.bluetooth_paired)
-        page.items.push_back({device.label, "Saved controller"});
+    if (!view.bluetooth_paired.empty()) {
+        bool any_connected = false;
+        for (const auto &device : view.bluetooth_paired) {
+            any_connected = any_connected || device.connected;
+            std::string details = device.connected ? "Connected" : "Saved";
+            if (device.preferred_user_id) details += " · User " + std::to_string(device.preferred_user_id);
+            if (!device.preferred_profile_id.empty()) details += " · " + device.preferred_profile_id;
+            page.items.push_back({device.label, details});
+        }
+        if (saved_controls && any_connected) task_button(page, catalog, "Disconnect", "Disconnect");
+        if (saved_controls) task_button(page, catalog, "Rename", "Rename");
+        task_button(page, catalog, "Forget", "Forget controller");
+    }
     return page;
 }
 

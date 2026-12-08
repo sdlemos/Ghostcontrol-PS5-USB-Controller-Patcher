@@ -268,6 +268,17 @@ std::string command_result(const std::string &name, const std::string &argument,
         if (name == "PROFILE_EXPORT") return "Profile exported to Ghosttooth API's exports folder.";
         return "Profile saved. Controller output is unchanged.";
     }
+    else if (name == "DIAGNOSTICS_EXPORT") {
+        const auto path = JsonReply(response).string_field("path");
+        return path.empty() ? "Support report path unavailable" : "Support report saved: " + path;
+    }
+    else if (name == "TITLE_PAUSE_ADD") return "Title output pause saved";
+    else if (name == "BLUETOOTH_DISCONNECT") return "Bluetooth disconnect requested";
+    else if (name == "TITLE_PAUSE_REMOVE") return "Title output pause removed";
+    else if (name == "HANDOFF_SWITCH" || name == "HANDOFF_STANDBY")
+        return "Controller change requested. Check the Controllers page.";
+    else if (name == "CALIBRATION_SAVE") return "Stick calibration saved";
+    else if (name.rfind("CALIBRATION_", 0) == 0) return {};
     else if (!json_field_is_true(response, "applied") &&
              name != "UPDATE_CHECK" && name != "UPDATE_DOWNLOAD" && name != "DEVICES" &&
              name != "UPDATE_INSTALL" && name != "UPDATE_ROLLBACK")
@@ -287,6 +298,9 @@ std::string command_result(const std::string &name, const std::string &argument,
 
     else if (name == "BLUETOOTH_RETRY") result = "Bluetooth retry started";
     else if (name == "BLUETOOTH_FORGET") result = "Bluetooth controller forgotten";
+    else if (name == "BLUETOOTH_RENAME") result = "Controller nickname saved";
+    else if (name == "BLUETOOTH_PREFERRED_USER") result = "Preferred user saved";
+    else if (name == "BLUETOOTH_PREFERRED_PROFILE") result = "Preferred profile saved";
     else if (name.rfind("SETUP_", 0) == 0) result = "Setup updated";
     else if (name == "DEVICES") result = "Connected controller list refreshed";
     else if (name == "UPDATE_CHECK")
@@ -371,16 +385,17 @@ ServiceSnapshot::parse_bluetooth_paired(std::string_view bluetooth_json)
         const auto start = pos;
         if (array[pos] != '{' || !json_detail::value_end(array, pos)) return {};
         const JsonReply entry(array.substr(start, pos - start));
-        const auto field = entry.raw("address");
-        const std::string address = entry.string_field("address");
-        // gc_bluetooth_format_status emits six uppercase hex octets joined by
-        // colons (%02X). Reject rather than normalize noncanonical identities.
-        if (!entry.valid || field.empty() || field.front() != '"' || address.size() != 17) return {};
-        for (std::size_t i = 0; i < address.size(); ++i) {
-            const char c = address[i];
-            if (i % 3 == 2 ? c != ':' : !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) return {};
+        const bool legacy = entry.raw("device").empty();
+        const auto field = entry.raw(legacy ? "address" : "device");
+        const std::string device = entry.string_field(legacy ? "address" : "device");
+        if (!entry.valid || field.empty() || field.front() != '"' || device.size() != (legacy ? 17 : 32)) return {};
+        for (std::size_t i = 0; i < device.size(); ++i) {
+            const char c = device[i];
+            const bool digit = c >= '0' && c <= '9';
+            const bool hex = legacy ? c >= 'A' && c <= 'F' : c >= 'a' && c <= 'f';
+            if (legacy && i % 3 == 2 ? c != ':' : !(digit || hex)) return {};
         }
-        for (const auto &seen : devices) if (seen.address == address) return {};
+        for (const auto &seen : devices) if (seen.device == device) return {};
         for (const char *key : {"le", "connected"}) {
             const auto value = entry.raw(key);
             if (!value.empty() && value != "true" && value != "false") return {};
@@ -400,7 +415,25 @@ ServiceSnapshot::parse_bluetooth_paired(std::string_view bluetooth_json)
         const bool classified = !vid.empty() && !pid.empty() && !entry.raw("le").empty();
         const std::string kind = classified ? bluetooth_kind(vid, pid, le) :
             (le ? "Bluetooth LE device" : "Bluetooth device");
-        devices.push_back({address, kind + " - " + address});
+        const auto nickname = entry.string_field("nickname");
+        const auto preferred_profile = entry.string_field("preferred_profile_id");
+        const auto user_raw = entry.raw("preferred_user_id");
+        uint64_t user = 0;
+        if (!legacy) {
+            if (entry.raw("nickname").empty() || entry.raw("nickname").front() != '"' ||
+                entry.raw("preferred_profile_id").empty() || entry.raw("preferred_profile_id").front() != '"' ||
+                nickname.size() >= 48 || preferred_profile.size() >= 64 ||
+                user_raw.empty() || user_raw.size() > 10) return {};
+            for (const char c : user_raw) {
+                if (c < '0' || c > '9') return {};
+                user = 10 * user + static_cast<unsigned>(c - '0');
+            }
+            if (user >= UINT32_MAX) return {};
+        }
+        const std::string label = (nickname.empty() ? kind : nickname) +
+            " · " + std::to_string(devices.size() + 1);
+        devices.push_back({device, label, nickname, preferred_profile,
+                           static_cast<uint32_t>(user), entry.is_true("connected")});
         json_detail::skip_space(array, pos);
         if (pos < array.size() && array[pos] == ',') { ++pos; json_detail::skip_space(array, pos); }
         else break;
@@ -825,6 +858,7 @@ void ServiceSnapshot::run()
     std::string reply(kReplyMax, '\0');
     auto next_status = Clock::now(), next_full = Clock::now();
     auto next_live = Clock::now(), next_motion = Clock::now();
+    auto next_calibration = Clock::now();
     auto next_native = Clock::now(), next_ack = Clock::now();
     std::string accepted_native_ack;
     constexpr auto native_interval = std::chrono::milliseconds(125);
@@ -837,13 +871,14 @@ void ServiceSnapshot::run()
     while (running_.load()) {
         // A continuous producer cannot grow the acknowledged batch without bound.
         if (batch_boundary && runtime_pending_.size() >= kMaxPending) { readback_runtime(reply); continue; }
-        bool live, motion, requested;
+        bool live, motion, requested, calibration_active;
         Command command;
         std::string native_poll, native_ack;
         bool have_command = false;
         {
             std::lock_guard guard(lock_);
             live = live_; motion = motion_; requested = refresh_; refresh_ = false;
+            calibration_active = calibration_active_;
             native_poll = native_poll_; native_ack = native_ack_;
             if (!commands_.empty()) {
                 command = std::move(commands_.front()); commands_.pop_front(); have_command = true;
@@ -908,6 +943,11 @@ void ServiceSnapshot::run()
             if (full_index == std::size(endpoints)) next_full = Clock::now() + kFullInterval;
             continue;
         }
+        if (calibration_active && now >= next_calibration) {
+            fetch_endpoint("SETUP_STATUS", reply);
+            next_calibration = Clock::now() + std::chrono::milliseconds(150);
+            continue;
+        }
         if (live && now >= next_live) {
             fetch_endpoint("SETUP_INPUT", reply); next_live = Clock::now() + kLiveInterval; continue;
         }
@@ -918,6 +958,7 @@ void ServiceSnapshot::run()
         if (!live && !motion) due = std::min(due, next_full);
         if (live) due = std::min(due, next_live);
         if (motion) due = std::min(due, next_motion);
+        if (calibration_active) due = std::min(due, next_calibration);
         if (!native_poll.empty()) due = std::min(due, next_native);
         if (!native_ack.empty() && native_ack != accepted_native_ack) due = std::min(due, next_ack);
         std::unique_lock guard(lock_);
@@ -966,6 +1007,7 @@ void ServiceSnapshot::run_command(const Command &command, std::string &reply)
         return;
     }
     push_toast(command_result(command.name, command.argument, reached, response));
+    if (acknowledged && command.name.starts_with("CALIBRATION_")) fetch_endpoint("SETUP_STATUS", reply);
 }
 
 void ServiceSnapshot::run_setup_begin(const Command &command, std::string &reply)
@@ -1257,6 +1299,11 @@ void ServiceSnapshot::fetch_endpoint(const char *name, std::string &reply)
         view_.detail = valid ? "" : reached ? "Invalid status reply" : gc_client_result_text(static_cast<GcClientResult>(result));
         if (valid) view_.status_json = body;
         view_.connection_checks = valid ? parse_connection_checks(body) : ConnectionChecks{};
+    }
+    if (std::strcmp(name, "SETUP_STATUS") == 0) {
+        const auto calibration = valid ? json.raw("calibration") : std::string_view{};
+        const auto stage = json_raw_value(calibration, "stage");
+        calibration_active_ = stage == "\"center\"" || stage == "\"range\"" || stage == "\"review\"";
     }
     if (!valid) return; // retain this endpoint's last-good view, not fresh validity
     if (std::strcmp(name, "RUNTIME_GET") == 0) view_.runtime_json = body;

@@ -79,6 +79,7 @@ TaskPage diagnostics_task(const Section &catalog, const ServiceSnapshot::View &v
     }
     task_button(page, catalog, "Recent log", "View log");
     task_button(page, catalog, "Bluetooth radio", "Bluetooth report");
+    task_button(page, catalog, "Export support report", "Export support report");
     info_tools(page, catalog);
     return page;
 }

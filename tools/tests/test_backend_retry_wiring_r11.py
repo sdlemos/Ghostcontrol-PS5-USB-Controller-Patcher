@@ -31,6 +31,7 @@ static vslot g_slot[HOST_MAX_PADS];
 static struct {
     int connected;
     uint64_t connection_generation;
+    struct { uint32_t user_id; } preference;
 } source_info[HOST_MAX_PADS];
 
 static int g_log_fd, g_log_close_uncertain;
@@ -45,6 +46,7 @@ static uint64_t slot_epoch[HOST_MAX_PADS], policy_generation[HOST_MAX_PADS];
 static long add_retry_at[HOST_MAX_PADS];
 static int polls, lock_count, log_count, dispatches, queued_adds;
 static uint64_t tracked_connection;
+static uint32_t requested_user;
 
 static void vpad_poll(long now)
 {
@@ -95,13 +97,16 @@ static int vpad_add_is_quarantined(int slot)
     return g_slot[slot].st == VP_UNCERTAIN || g_slot[slot].st == VP_DELETE_FAILED;
 }
 
-static int vpad_add(int slot)
+static int vpad_add_preferred(int slot, uint32_t user_id)
 {
     assert(lock_count > 0 && !vpad_add_is_quarantined(slot));
     queued_adds++;
+    requested_user = user_id;
     g_slot[slot].st = VP_QUEUED;
     return 1;
 }
+
+static int __attribute__((unused)) vpad_add(int slot) { return vpad_add_preferred(slot, 0); }
 
 static void vpad_connection_track(int slot, uint64_t generation)
 {
@@ -131,10 +136,12 @@ static void reset(void)
         policy_generation[i] = 23;
         source_info[i].connected = 0;
         source_info[i].connection_generation = 0;
+        source_info[i].preference.user_id = 0;
     }
     inject_ready = policy_valid = 1;
     polls = lock_count = log_count = dispatches = queued_adds = 0;
     tracked_connection = 0;
+    requested_user = 0;
     g_log_fd = -1;
     g_log_close_uncertain = 0;
 }
@@ -144,9 +151,11 @@ static void setup_bt(void)
     reset();
     bt_owned[0] = output_allowed[0] = source_info[0].connected = want_add[0] = 1;
     source_info[0].connection_generation = 37;
+    source_info[0].preference.user_id = 42;
     apply_bt(11000);
     assert(!want_add[0] && backend_added[0] && queued_adds == 1);
     assert(tracked_connection == 37 && dispatches == 1 && lock_count == 0);
+    assert(requested_user == 42);
     /* vpad_poll failed before AddDevice. The physical source remains admitted. */
     g_slot[0].st = VP_FAILED;
 }

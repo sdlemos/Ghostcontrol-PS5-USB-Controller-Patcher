@@ -18,12 +18,14 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "gc_bt_preference.h"
 #include "gc_controller_instance.h"
 
 #define GC_BT_MAX_PADS   4
 #define GC_BT_DB_MAX     16
 #define GC_BT_DESC_MAX   1024
 #define GC_BT_PROFILE_MAX 48
+#define GC_BT_DEVICE_MAX 33
 
 typedef struct { uint64_t occurrence; uint16_t handle; } GcBtOrigin;
 
@@ -39,6 +41,7 @@ typedef struct {
     int desc_len;
     GcInstanceTransport instance_transport;
     GcInstanceProof instance_proof;
+    GcBtPreference preference;
 } GcBtController;
 
 /* A normalized pad report. buttons use the ScePadData bit layout, so the
@@ -107,8 +110,10 @@ typedef struct {
     int  paired_count;
     struct {
         unsigned char addr[6];
+        char device[GC_BT_DEVICE_MAX];
         uint16_t vid, pid;
         int le, connected;
+        GcBtPreference preference;
     } paired[GC_BT_DB_MAX];
     int  controller_count;
     struct {
@@ -147,8 +152,14 @@ int   gc_bt_resume_saved(GcBt *bt);
 int   gc_bt_pair(GcBt *bt, int seconds);
 /* Re-arms a radio that gave up (state failed). Returns 0 if accepted. */
 int   gc_bt_retry(GcBt *bt);
-/* Drops a saved pad by "AA:BB:CC:DD:EE:FF". Returns 0 if accepted. */
-int   gc_bt_forget(GcBt *bt, const char *addr);
+/* Saved-device operations use a selector from GcBtStatus. Forget also accepts
+ * a legacy identity address. Returns 0 on success, 1 while in progress, or
+ * -1 on failure. Disconnect success means the request reached the radio;
+ * the connected snapshot follows the HCI completion. */
+int   gc_bt_forget(GcBt *bt, const char *device);
+int   gc_bt_disconnect(GcBt *bt, const char *device);
+int   gc_bt_set_preference(GcBt *bt, const char *device,
+                           const GcBtPreference *preference, unsigned fields);
 
 void  gc_bt_snapshot(GcBt *bt, GcBtStatus *out);
 

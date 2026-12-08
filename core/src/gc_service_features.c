@@ -21,6 +21,10 @@
 #include "gc_setup.h"
 #include "gc_setup_preview.h"
 #include "gc_setup_trace.h"
+#include "gc_support_report.h"
+#include "gc_stick_calibration.h"
+#include "gc_title_pause.h"
+#include "gc_product_version.h"
 #include <json-c/json.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -42,6 +46,15 @@ static GcSetup feat_setup;
 static GcServiceSource feat_setup_source;
 static int feat_setup_source_valid;
 static GcBt *feat_bt;
+static GcTitlePause title_rules;
+static GcStickCalibrationDraft feat_calibration;
+static uint64_t calibration_token;
+static uint64_t title_check_at;
+static char running_title[GC_TITLE_ID_SIZE];
+static int title_rule_active;
+
+extern int32_t sceLncUtilGetAppIdOfRunningBigApp(void);
+extern int sceLncUtilGetAppTitleId(uint32_t app_id, char *title);
 static int consumer_registered;
 /* Failed partial cleanup must never resume input or reset its native owners.
  * The app serializes tick/output/commands; callbacks may observe this fence. */
@@ -112,6 +125,7 @@ static void setup_trace_record(uint64_t now, const ScePadData *input,
 static void discard_draft(void)
 {
     setup_trace_finish("draft_closed");
+    gc_stick_calibration_cancel(&feat_calibration);
     memset(&feat_setup, 0, sizeof feat_setup); feat_setup.target = -1;
     memset(&feat_setup_source, 0, sizeof feat_setup_source);
     feat_setup_source_valid = feat_setup_input_ok = draft_instance = 0;
@@ -269,7 +283,7 @@ static int source_sample(const char *path, uint16_t vid, uint16_t pid,
         }
     }
     return matched && gc_service_inject_read_source_checked(selected, data, raw,
-        GC_SERVICE_REPORT_MAX, raw_length) && data->connected;
+        GC_SERVICE_REPORT_MAX, raw_length, NULL) && data->connected;
 }
 
 /* Caller holds feat_mu. Never adopt a replacement connection implicitly. */
@@ -325,10 +339,12 @@ static int pad_fresh(uint64_t now)
         ScePadData input;
         uint8_t raw[GC_SERVICE_REPORT_MAX];
         size_t raw_length = 0;
+        uint64_t sequence = 0;
         feat_setup_input_ok = setup_source_current() &&
-            gc_service_inject_read_source_checked(&feat_setup_source, &input, raw, sizeof raw, &raw_length);
+            gc_service_inject_read_source_checked(&feat_setup_source, &input, raw, sizeof raw, &raw_length, &sequence);
         if (feat_setup_input_ok) {
             setup_trace_record(now, &input, raw, raw_length);
+            gc_stick_calibration_feed(&feat_calibration, &input, sequence, now);
             /* Decoded input is the learning surface. A descriptor with no
              * standard usages decodes to an empty pad, so also offer the raw
              * report: the learner derives discrete bits from it (and uses it
@@ -393,6 +409,12 @@ void gc_service_features_init(struct GcConfigStore *config)
     const char *root = config ? gc_config_root(config) : "/data/ghostcontrol";
     char db[GC_CONFIG_PATH_MAX];
     feat_config = config;
+    title_rules = (GcTitlePause){0};
+    title_check_at = 0;
+    running_title[0] = 0;
+    title_rule_active = 0;
+    if (gc_title_pause_load(&title_rules, root) != 0)
+        log_line("output rules: could not read saved title list");
     /* Constructor quiescence: no installed hook or prior source/feature calls. */
     atomic_store_explicit(&invalidation_generation,0,memory_order_relaxed);
     atomic_store_explicit(&revocation_pending,0,memory_order_relaxed);
@@ -418,6 +440,8 @@ void gc_service_features_init(struct GcConfigStore *config)
     consumer_registered = config != NULL;
     gc_service_inject_init();
     gc_service_inject_set_config(config);
+    if (gc_stick_calibration_store_open(root) != 0)
+        log_line("stick calibration: could not open saved calibration store");
     feat_bt = gc_bt_start_disabled(gc_service_inject_ops(), db);
     gc_service_inject_set_bt(feat_bt);
     if (!feat_bt) {
@@ -457,6 +481,7 @@ int gc_service_features_close_checked(void)
     feat_bt=NULL;
     gc_service_inject_set_bt(NULL);
     if(gc_service_inject_close_checked()) return -1;
+    gc_stick_calibration_store_close();
     if(gc_service_output_close_checked()) return -1;
     if(log_close_checked()) return -1;
     if(pthread_mutex_lock(&feat_mu)) return -1;
@@ -495,14 +520,43 @@ void gc_service_features_close(void)
         consumer_registered = 0;
     }
     gc_service_inject_close();
+    gc_stick_calibration_store_close();
     gc_service_inject_set_config(NULL);
     feat_config = NULL;
     atomic_store_explicit(&revocation_epoch,0,memory_order_release);
 }
 
+static void refresh_output_title(uint64_t now_ms)
+{
+    if (now_ms < title_check_at) return;
+    title_check_at = now_ms + 750;
+    if (!title_rules.count) {
+        running_title[0] = 0;
+    } else {
+        int32_t app_id = sceLncUtilGetAppIdOfRunningBigApp();
+        if (app_id == -1 || app_id == 0) {
+            running_title[0] = 0;
+        } else if (app_id > 0) {
+            char observed[64] = {0};
+            char canonical[GC_TITLE_ID_SIZE];
+            if (sceLncUtilGetAppTitleId((uint32_t)app_id, observed) == 0 &&
+                memchr(observed, 0, sizeof observed) && gc_title_id(observed, canonical) == 0)
+                memcpy(running_title, canonical, sizeof running_title);
+            /* A failed lookup doesn't authorize sending commands into a title
+             * whose output was paused on the last successful observation. */
+        }
+    }
+    const int pause = gc_title_pause_matches(&title_rules, running_title);
+    if (pause == title_rule_active) return;
+    title_rule_active = pause;
+    gc_service_inject_set_paused(pause);
+    log_line("controller output: %s for selected title", pause ? "paused" : "resumed");
+}
+
 void gc_service_features_tick(uint64_t now_ms)
 {
     if(gc_service_features_retiring()) return;
+    refresh_output_title(now_ms);
     gc_service_inject_tick((long)now_ms);
     pad_fresh(now_ms);
     gc_connection_notices_tick(now_ms);
@@ -516,6 +570,8 @@ static void connection_check_add(struct json_object *checks, const GcServiceSour
     struct json_object *item = json_object_new_object();
     json_object_object_add(item, "transport", json_object_new_string(source->transport));
     json_object_object_add(item, "generation", json_object_new_uint64(source->connection_generation));
+    if (source->virtual_slot >= 0)
+        json_object_object_add(item, "virtual_slot", json_object_new_int(source->virtual_slot + 1));
     json_object_object_add(item, "decoded", json_object_new_boolean(source->input_available));
     json_object_object_add(item, "klog", json_object_new_string(check->klog));
     json_object_object_add(item, "step", json_object_new_string(check->step));
@@ -524,7 +580,7 @@ static void connection_check_add(struct json_object *checks, const GcServiceSour
     if (check->bound_user != -1)
         json_object_object_add(item, "bound_user", json_object_new_int64((uint32_t)check->bound_user));
     const VpadFirstFailure *failure = &check->first_failure;
-    if (failure->reason) {
+    if (failure->reason && check->generation == source->connection_generation) {
         struct json_object *first = json_object_new_object();
         json_object_object_add(first, "step", json_object_new_string(failure->step));
         json_object_object_add(first, "klog", json_object_new_string(failure->klog));
@@ -534,6 +590,19 @@ static void connection_check_add(struct json_object *checks, const GcServiceSour
         json_object_object_add(item, "first_failure", first);
     }
     json_object_object_add(checks, key, item);
+}
+
+void gc_service_features_extensions(struct json_object *out)
+{
+    struct json_object *summary = json_object_new_object();
+    const char *handoff_error = NULL;
+    const int pending = gc_service_inject_handoff_status(&handoff_error);
+    json_object_object_add(summary, "handoff_pending", json_object_new_boolean(pending));
+    json_object_object_add(summary, "handoff_error", json_object_new_string(handoff_error ? handoff_error : ""));
+    json_object_object_add(summary, "running_title", json_object_new_string(running_title));
+    json_object_object_add(summary, "output_paused", json_object_new_boolean(title_rule_active));
+    json_object_object_add(summary, "title_rules", json_object_new_int((int)title_rules.count));
+    json_object_object_add(out, "output_options", summary);
 }
 
 void gc_service_features_slot(struct json_object *slots, struct json_object *checks)
@@ -567,27 +636,38 @@ void gc_service_features_slot(struct json_object *slots, struct json_object *che
             json_object_object_add(checks, "startup_tcp_errno", json_object_new_int(tcp_error));
     }
     GcServiceSource sources[GC_BT_MAX_PADS];
-    const GcServiceSource *by_slot[GC_BT_MAX_PADS] = {0};
+    struct {
+        const GcServiceSource *source;
+        int32_t user;
+        int live;
+    } outputs[GC_BT_MAX_PADS] = {0};
     const size_t count = checks ? gc_service_inject_sources(sources, GC_BT_MAX_PADS) : 0;
-    for (size_t n = 0; n < count; ++n)
-        if (sources[n].slot >= 0 && sources[n].slot < GC_BT_MAX_PADS)
-            by_slot[sources[n].slot] = &sources[n];
+    for (size_t n = 0; n < count; ++n) {
+        const GcServiceSource *source = &sources[n];
+        const int anchor = source->virtual_slot;
+        const int routed = anchor >= 0 && anchor < GC_BT_MAX_PADS;
+        VpadConnectionCheck check = vpad_connection_check(routed ? anchor : source->slot,
+            routed ? source->virtual_connection_generation : source->connection_generation);
+        const char *blocked = source->output_error;
+        if (!*blocked || !strcmp(blocked, "backend_pending")) blocked = NULL;
+        vpad_report_current(&check, source->virtual_live, blocked);
+        connection_check_add(checks, source, &check);
+        if (routed) {
+            outputs[anchor].source = source;
+            outputs[anchor].user = check.bound_user;
+            outputs[anchor].live = source->virtual_live && !blocked;
+        }
+    }
     for (int i = 0; i < GC_BT_MAX_PADS; ++i) {
         struct json_object *virt = json_object_new_object();
         char path[16], vid_text[16];
-        const GcServiceSource *source = by_slot[i];
-        int live = 0;
-        int32_t user = -1;
+        const GcServiceSource *source = outputs[i].source;
+        const int live = outputs[i].live;
+        const int32_t user = live ? outputs[i].user : -1;
         uint16_t vid = 0, pid = 0;
-        if (source) {
-            VpadConnectionCheck check = vpad_connection_check(i, source->connection_generation);
-            const char *blocked = source->output_error;
-            if (!*blocked || !strcmp(blocked, "backend_pending")) blocked = NULL;
-            vpad_report_current(&check, source->virtual_live, blocked);
-            connection_check_add(checks, source, &check);
-            live = source->virtual_live && !blocked;
-            if (live && source->input_available) { vid = source->vid; pid = source->pid; }
-            if (live) user = check.bound_user;
+        if (live && source->input_available) {
+            vid = source->vid;
+            pid = source->pid;
         }
         snprintf(path, sizeof path, "vpad-%d", i);
         snprintf(vid_text, sizeof vid_text, "%04X:%04X", vid, pid);
@@ -761,12 +841,46 @@ static int parse_hex_u16(const char *value, uint16_t *output)
     return 0;
 }
 
+static void calibration_view(struct json_object *o, int active)
+{
+    static const char *axis[] = {"lx", "ly", "rx", "ry"};
+    struct json_object *calibration = json_object_new_object();
+    const char *message = NULL;
+    const int selected = active && feat_setup_source_valid;
+    if (active && !selected && feat_calibration.stage != GC_STICK_IDLE)
+        message = "The selected controller disconnected or changed. Cancel and choose the controller again.";
+    else if (selected && !gc_stick_calibration_eligible(&feat_setup_source.binding))
+        message = "Stick calibration requires an individually identified Bluetooth Classic controller.";
+    else if (selected && !feat_setup_input_ok)
+        message = "Stick input is unavailable. Reconnect the selected controller and begin setup again.";
+    else if (selected && !gc_stick_calibration_storage_ready())
+        message = "The service could not open the saved stick calibration store.";
+    json_object_object_add(calibration, "available", json_object_new_boolean(selected && !message));
+    if (message) json_object_object_add(calibration, "message", json_object_new_string(message));
+    json_object_object_add(calibration, "stage",
+        json_object_new_string(gc_stick_calibration_stage_name(feat_calibration.stage)));
+    json_object_object_add(calibration, "center_ready",
+        json_object_new_boolean(gc_stick_calibration_center_ready(&feat_calibration)));
+    json_object_object_add(calibration, "range_ready",
+        json_object_new_boolean(gc_stick_calibration_range_ready(&feat_calibration)));
+    decimal_field(calibration, "review_token", feat_calibration.stage == GC_STICK_REVIEW ? calibration_token : 0);
+    if (feat_calibration.stage != GC_STICK_IDLE) {
+        for (unsigned i = 0; i < GC_STICK_AXIS_COUNT; ++i) {
+            char summary[144];
+            gc_stick_calibration_summary(&feat_calibration, i, summary, sizeof summary);
+            json_object_object_add(calibration, axis[i], json_object_new_string(summary));
+        }
+    }
+    json_object_object_add(o, "calibration", calibration);
+}
+
 static int setup_status(char *out, size_t cap, int with_input)
 {
     struct json_object *o = json_object_new_object();
     pthread_mutex_lock(&feat_mu);
     int leased = feat_setup.active && draft_consumer_acquire() == 0;
-    if (leased && !setup_source_current()) discard_draft();
+    if (leased && !setup_source_current() && feat_calibration.stage == GC_STICK_IDLE)
+        discard_draft();
     int active = feat_setup.active, target = feat_setup.target;
     instance_caps(o);
     if (active && draft_instance) {
@@ -777,6 +891,7 @@ static int setup_status(char *out, size_t cap, int with_input)
     }
     json_object_object_add(o, "ok", json_object_new_boolean(1));
     json_object_object_add(o, "active", json_object_new_boolean(active));
+    calibration_view(o, active && leased);
     json_object_object_add(o, "trace_active", json_object_new_boolean(setup_trace.generation != 0));
     json_object_object_add(o, "source_valid", json_object_new_boolean(active && feat_setup_source_valid));
     json_object_object_add(o, "source_connection_generation", json_object_new_uint64(
@@ -902,7 +1017,7 @@ static int setup_begin(const char *arg, char *out, size_t cap)
     int kind_ok = admission.kind == GC_RESOLVE_NONE || admission.kind == GC_RESOLVE_MODEL ||
         admission.kind == GC_RESOLVE_INSTANCE;
     int refuses = resolved || !kind_ok;
-    int live = gc_service_inject_read_source_checked(&selected, &input, raw, sizeof raw, &raw_length);
+    int live = gc_service_inject_read_source_checked(&selected, &input, raw, sizeof raw, &raw_length, NULL);
     if (refuses || (!live && !editing)) {
         gc_config_policy_release(feat_config);
         pthread_mutex_unlock(&feat_mu);
@@ -912,6 +1027,7 @@ static int setup_begin(const char *arg, char *out, size_t cap)
         feat_setup_source.connection_generation == selected.connection_generation)
         gc_setup_rebegin(&feat_setup, &profile, parts[0]);
     else gc_setup_begin(&feat_setup, &profile, parts[0]);
+    gc_stick_calibration_cancel(&feat_calibration);
     feat_setup_source = selected; feat_setup_source_valid = 1;
     {
         unsigned span_offset = 0;
@@ -1126,13 +1242,14 @@ static int setup_begin_instance(const char *arg,char *out,size_t cap)
     snprintf(profile.protocol,sizeof profile.protocol,"%s",selected.protocol);
     profile.match_any_vid=profile.match_any_pid=0; profile.match_vid=selected.vid; profile.match_pid=selected.pid; profile.enabled=1;
     ScePadData input;
-    if (!gc_service_inject_read_source_checked(&selected,&input,NULL,0,NULL)) {error="source_binding_mismatch"; goto refused;}
+    if (!gc_service_inject_read_source_checked(&selected,&input,NULL,0,NULL,NULL)) {error="source_binding_mismatch"; goto refused;}
     if (gc_config_instance_check_held(feat_config,GC_INSTANCE_REQUIRE_LIVE,why,sizeof why)) {error=why; goto refused;}
     if (feat_setup.active && draft_instance && draft_epoch == gc_service_features_instance_revocation_epoch() &&
         feat_setup_source.binding.connection_generation == selected.binding.connection_generation &&
         !strcmp(draft_controller_id,controller_id) && !strcmp(draft_profile_id,profile_id))
         gc_setup_rebegin(&feat_setup,&profile,selected.path);
     else gc_setup_begin(&feat_setup,&profile,selected.path);
+    gc_stick_calibration_cancel(&feat_calibration);
     feat_setup_source=selected; feat_setup_source_valid=feat_setup_input_ok=1;
     gc_setup_seed_buttons(&feat_setup,input.buttons); feat_setup.input=input;
     draft_instance=1; draft_epoch=gc_service_features_instance_revocation_epoch();
@@ -1357,10 +1474,22 @@ static int bluetooth_command(const char *cmd, const char *arg, char *out, size_t
         ok = gc_bt_retry(feat_bt);
         resume = 1;
     } else if (!strcmp(cmd, "BLUETOOTH_FORGET")) {
-        char canonical[18];
-        if (gc_bluetooth_canonical_address(arg, canonical))
-            return fail("invalid_bluetooth_address", NULL, out, cap);
-        ok = gc_bt_forget(feat_bt, canonical);
+        ok = gc_bt_forget(feat_bt, arg);
+    } else if (!strcmp(cmd, "BLUETOOTH_DISCONNECT")) {
+        ok = gc_bt_disconnect(feat_bt, arg);
+    } else if (!strcmp(cmd, "BLUETOOTH_USERS")) {
+        if (*arg) return fail("unexpected_argument", NULL, out, cap);
+        return gc_bluetooth_format_users(out, cap);
+    } else if (!strcmp(cmd, "BLUETOOTH_RENAME") ||
+               !strcmp(cmd, "BLUETOOTH_PREFERRED_USER") ||
+               !strcmp(cmd, "BLUETOOTH_PREFERRED_PROFILE")) {
+        const unsigned field = !strcmp(cmd, "BLUETOOTH_RENAME") ? GC_BT_PREF_NICKNAME :
+            !strcmp(cmd, "BLUETOOTH_PREFERRED_USER") ? GC_BT_PREF_USER : GC_BT_PREF_PROFILE;
+        GcBtPreference preference;
+        char device[GC_BT_DEVICE_MAX];
+        if (gc_bluetooth_parse_preference(arg, field, device, &preference))
+            return fail("invalid_bluetooth_preference", NULL, out, cap);
+        ok = gc_bt_set_preference(feat_bt, device, &preference, field);
     } else if (!strcmp(cmd, "BLUETOOTH_STOP")) {
         gc_bt_set_enabled(feat_bt, 0);
         ok = 0;
@@ -1368,7 +1497,7 @@ static int bluetooth_command(const char *cmd, const char *arg, char *out, size_t
     } else {
         return fail("unknown_bluetooth_command", NULL, out, cap);
     }
-    if (ok) return fail("bluetooth_control_unavailable", NULL, out, cap);
+    if (ok < 0) return fail("bluetooth_control_unavailable", NULL, out, cap);
     {
         struct json_object *o = json_object_new_object();
         if (resume >= 0)
@@ -1377,10 +1506,234 @@ static int bluetooth_command(const char *cmd, const char *arg, char *out, size_t
         json_object_object_add(o, "ok", json_object_new_boolean(1));
         json_object_object_add(o, "command", json_object_new_string(cmd));
         json_object_object_add(o, "accepted", json_object_new_boolean(1));
-        json_object_object_add(o, "pending", json_object_new_boolean(strcmp(cmd, "BLUETOOTH_STOP") != 0));
-        json_object_object_add(o, "applied", json_object_new_boolean(!strcmp(cmd, "BLUETOOTH_STOP")));
+        const int pending = ok > 0 || resume >= 0 || !strcmp(cmd, "BLUETOOTH_DISCONNECT");
+        json_object_object_add(o, "pending", json_object_new_boolean(pending));
+        json_object_object_add(o, "applied", json_object_new_boolean(!pending));
         return write_json(o, out, cap);
     }
+}
+
+static const char *calibration_change(const char *cmd, const char *arg)
+{
+    if (!strcmp(cmd, "CALIBRATION_CANCEL")) {
+        if (*arg) return "unexpected_argument";
+        gc_stick_calibration_cancel(&feat_calibration);
+        return NULL;
+    }
+    if (!feat_setup.active || !feat_setup_source_valid || !feat_setup_input_ok ||
+        !setup_source_current() || !gc_stick_calibration_eligible(&feat_setup_source.binding))
+        return "calibration_source_unavailable";
+    if (!strcmp(cmd, "CALIBRATION_SAVE")) {
+        uint64_t supplied = 0;
+        if (parse_connection_generation(arg, &supplied) || !supplied ||
+            supplied != calibration_token || feat_calibration.stage != GC_STICK_REVIEW)
+            return "calibration_review_changed";
+        if (gc_service_inject_source_acquire(&feat_setup_source))
+            return "calibration_source_changed";
+        const int saved = gc_stick_calibration_save(&feat_calibration, &feat_setup_source.binding);
+        gc_service_inject_source_release();
+        return saved ? "calibration_save_failed" : NULL;
+    }
+    if (*arg) return "unexpected_argument";
+    if (!strcmp(cmd, "CALIBRATION_START")) {
+        if (feat_calibration.stage != GC_STICK_IDLE || calibration_token == UINT64_MAX)
+            return "calibration_already_started";
+        if (feat_setup.target >= 0) return "setup_capture_open";
+        if (!calibration_token) {
+            char session[33];
+            if (gc_service_inject_process_session(session, sizeof session))
+                return "calibration_unavailable";
+            session[15] = 0;
+            calibration_token = strtoull(session, NULL, 16);
+        }
+        ScePadData input;
+        uint64_t sequence;
+        if (!gc_service_inject_read_source_checked(&feat_setup_source, &input, NULL, 0, NULL, &sequence))
+            return "calibration_source_changed";
+        if (gc_stick_calibration_begin(&feat_calibration, &feat_setup_source.binding, sequence))
+            return "calibration_unavailable";
+        ++calibration_token;
+        return NULL;
+    }
+    if (!strcmp(cmd, "CALIBRATION_RANGE"))
+        return gc_stick_calibration_range(&feat_calibration) ? "calibration_center_not_ready" : NULL;
+    if (!strcmp(cmd, "CALIBRATION_REVIEW"))
+        return gc_stick_calibration_review(&feat_calibration) ? "calibration_range_not_ready" : NULL;
+    return "unknown_calibration_command";
+}
+
+static int calibration_command(const char *cmd, const char *arg, char *out, size_t cap)
+{
+    pthread_mutex_lock(&feat_mu);
+    const int leased = feat_setup.active && draft_consumer_acquire() == 0;
+    const char *error = leased || !strcmp(cmd, "CALIBRATION_CANCEL")
+        ? calibration_change(cmd, arg) : "calibration_source_unavailable";
+    if (leased) draft_consumer_release();
+    pthread_mutex_unlock(&feat_mu);
+    if (error) return fail(error, NULL, out, cap);
+    if (!strcmp(cmd, "CALIBRATION_SAVE")) {
+        struct json_object *saved = json_object_new_object();
+        json_object_object_add(saved, "ok", json_object_new_boolean(1));
+        json_object_object_add(saved, "saved", json_object_new_boolean(1));
+        return write_json(saved, out, cap);
+    }
+    return setup_status(out, cap, 0);
+}
+
+static int export_support(const char *arg, char *out, size_t cap)
+{
+    if (*arg) return fail("unexpected_argument", NULL, out, cap);
+    GcServiceSource sources[4] = {0};
+    GcSupportSlot slots[4] = {0};
+    size_t count = gc_service_inject_sources(sources, 4);
+    if (count > 4) count = 4;
+    for (size_t i = 0; i < count; ++i) {
+        const GcServiceSource *s = &sources[i];
+        VpadConnectionCheck check = s->virtual_slot >= 0 ?
+            vpad_connection_check(s->virtual_slot, s->virtual_connection_generation) :
+            vpad_connection_check(s->slot, s->connection_generation);
+        slots[i] = (GcSupportSlot) {
+            .slot = (unsigned)s->slot + 1,
+            .virtual_slot = (unsigned)(s->virtual_slot + 1),
+            .transport = !strcmp(s->transport, "usb") ? GC_SUPPORT_USB :
+                         !strcmp(s->transport, "bluetooth") ? GC_SUPPORT_BT : GC_SUPPORT_UNKNOWN,
+            .vid = s->vid, .pid = s->pid, .decoded = s->input_available,
+            .ready = s->virtual_live && !title_rule_active,
+            .stage = title_rule_active ? "paused_by_title" : check.step,
+            .first_failure = check.first_failure.reason ? check.first_failure.reason : check.reason,
+            .code = check.first_failure.reason ? check.first_failure.code : check.code
+        };
+    }
+    GcBtStatus bluetooth = {0};
+    if (feat_bt) gc_bt_snapshot(feat_bt, &bluetooth);
+    const GcSupportSystem system = {
+        .version = GC_PRODUCT_VERSION,
+#ifdef GC_BUILD_REVISION
+        .revision = GC_BUILD_REVISION,
+#endif
+        .startup_tcp_error = vpad_startup_tcp_error(),
+        .radio_open = bluetooth.diag.radio_open,
+        .radio_open_failures = bluetooth.diag.open_failures,
+        .radio_transport_losses = bluetooth.diag.transport_losses
+    };
+    char path[512];
+    if (!feat_config || gc_support_report_write(gc_config_root(feat_config), slots, count,
+                                                 &system, path, sizeof path))
+        return fail("export_failed", "Could not write the support report", out, cap);
+    struct json_object *response = json_object_new_object();
+    json_object_object_add(response, "ok", json_object_new_boolean(1));
+    json_object_object_add(response, "path", json_object_new_string(path));
+    return write_json(response, out, cap);
+}
+
+static int title_pause_command(const char *cmd, const char *arg, char *out, size_t cap)
+{
+    if (!feat_config) return fail("configuration_unavailable", NULL, out, cap);
+    if (!strcmp(cmd, "TITLE_PAUSE_STATUS")) {
+        if (*arg) return fail("unexpected_argument", NULL, out, cap);
+    } else {
+        const int add = !strcmp(cmd, "TITLE_PAUSE_ADD");
+        if (!add && strcmp(cmd, "TITLE_PAUSE_REMOVE"))
+            return fail("unknown_output_rule", NULL, out, cap);
+        if (gc_title_pause_update(&title_rules, gc_config_root(feat_config), arg, add))
+            return fail("title_rule_failed", "Enter a title ID, for example PPSA12345", out, cap);
+        title_check_at = 0;
+    }
+    struct json_object *response = json_object_new_object();
+    struct json_object *titles = json_object_new_array();
+    for (size_t i = 0; i < title_rules.count; ++i)
+        json_object_array_add(titles, json_object_new_string(title_rules.title[i]));
+    json_object_object_add(response, "ok", json_object_new_boolean(1));
+    json_object_object_add(response, "titles", titles);
+    json_object_object_add(response, "running_title", json_object_new_string(running_title));
+    json_object_object_add(response, "paused", json_object_new_boolean(title_rule_active));
+    return write_json(response, out, cap);
+}
+
+static int split_handoff_source(char *wire, char **session, char **path, uint64_t *generation)
+{
+    char *first = strchr(wire, '|');
+    if (!first) return -1;
+    *first = 0;
+    char *second = strchr(first + 1, '|');
+    if (!second) return -1;
+    *second = 0;
+    if (strlen(wire) != 32 || strspn(wire, "0123456789abcdef") != 32 ||
+        !first[1] || strlen(first + 1) >= GC_SERVICE_SOURCE_PATH_MAX ||
+        parse_connection_generation(second + 1, generation) || !*generation)
+        return -1;
+    *session = wire;
+    *path = first + 1;
+    return 0;
+}
+
+static int handoff_options(const char *cmd, const char *arg, char *out, size_t cap)
+{
+    const int second = !strcmp(cmd, "HANDOFF_TO");
+    char session[33], token[128];
+    char *from_session = NULL, *from_path = NULL;
+    uint64_t from_generation = 0;
+    if (gc_service_inject_process_session(session, sizeof session))
+        return fail("controller_session_unavailable", NULL, out, cap);
+    if (second) {
+        if (snprintf(token, sizeof token, "%s", arg) >= (int)sizeof token ||
+            split_handoff_source(token, &from_session, &from_path, &from_generation) ||
+            strcmp(session, from_session))
+            return fail("controller_source_changed", NULL, out, cap);
+    } else if (*arg) return fail("unexpected_argument", NULL, out, cap);
+
+    GcServiceSource sources[4];
+    const size_t count = gc_service_inject_sources(sources, 4);
+    struct json_object *response = json_object_new_object();
+    struct json_object *options = json_object_new_array();
+    json_object_object_add(response, "ok", json_object_new_boolean(1));
+    json_object_object_add(response, "items", options);
+    for (size_t i = 0; i < count && i < 4; ++i) {
+        const GcServiceSource *source = &sources[i];
+        if (!source->connected || !source->input_available ||
+            !source->connection_generation || strpbrk(source->path, "|>") ||
+            (!second && (!source->virtual_live || source->handoff_standby)) ||
+            (second && !strcmp(source->path, from_path)))
+            continue;
+        char value[128], label[144];
+        snprintf(value, sizeof value, "%s|%s|%llu", session, source->path,
+                 (unsigned long long)source->connection_generation);
+        const int display_slot = second ? source->slot : source->virtual_slot;
+        snprintf(label, sizeof label, "%s (%s, %s %d)", source->name,
+                 source->transport, second ? "input" : "virtual output", display_slot + 1);
+        struct json_object *item = json_object_new_object();
+        json_object_object_add(item, "label", json_object_new_string(label));
+        json_object_object_add(item, "value", json_object_new_string(value));
+        json_object_array_add(options, item);
+    }
+    return write_json(response, out, cap);
+}
+
+static int handoff_command(const char *cmd, const char *arg, char *out, size_t cap)
+{
+    if (!strcmp(cmd, "HANDOFF_FROM") || !strcmp(cmd, "HANDOFF_TO"))
+        return handoff_options(cmd, arg, out, cap);
+    if (strcmp(cmd, "HANDOFF_SWITCH") && strcmp(cmd, "HANDOFF_STANDBY"))
+        return fail("unknown_handoff_command", NULL, out, cap);
+
+    char wire[256], *from_session = NULL, *from_path = NULL, *to_session = NULL, *to_path = NULL;
+    uint64_t from_generation = 0, to_generation = 0;
+    if (snprintf(wire, sizeof wire, "%s", arg) >= (int)sizeof wire)
+        return fail("invalid_handoff", NULL, out, cap);
+    char *to = strchr(wire, '>');
+    if (!to) return fail("invalid_handoff", NULL, out, cap);
+    *to++ = 0;
+    if (split_handoff_source(wire, &from_session, &from_path, &from_generation) ||
+        split_handoff_source(to, &to_session, &to_path, &to_generation) ||
+        strcmp(from_session, to_session))
+        return fail("invalid_handoff", NULL, out, cap);
+    const char *error = gc_service_inject_handoff(from_session, from_path, from_generation,
+                                                   to_path, to_generation, !strcmp(cmd, "HANDOFF_STANDBY"));
+    if (error) return fail(error, NULL, out, cap);
+    struct json_object *response = json_object_new_object();
+    json_object_object_add(response, "ok", json_object_new_boolean(1));
+    json_object_object_add(response, "pending", json_object_new_boolean(1));
+    return write_json(response, out, cap);
 }
 
 int gc_service_features_command(const char *cmd, const char *arg, char *out, size_t cap)
@@ -1391,6 +1744,19 @@ int gc_service_features_command(const char *cmd, const char *arg, char *out, siz
        (!strncmp(cmd,"SETUP_",6) || !strcmp(cmd,"DEVICES") ||
         (!strncmp(cmd,"BLUETOOTH_",10) && strcmp(cmd,"BLUETOOTH_STATUS"))))
         return fail("input_release_uncertain","Native input cleanup is incomplete; no new input work was accepted",out,cap);
+    if (!strcmp(cmd, "DIAGNOSTICS_EXPORT")) return export_support(arg, out, cap);
+    if (!strncmp(cmd, "CALIBRATION_", 12)) {
+        if (gc_service_features_retiring()) return fail("input_release_uncertain", NULL, out, cap);
+        return calibration_command(cmd, arg, out, cap);
+    }
+    if (!strncmp(cmd, "HANDOFF_", 8)) {
+        if (gc_service_features_retiring()) return fail("input_release_uncertain", NULL, out, cap);
+        return handoff_command(cmd, arg, out, cap);
+    }
+    if (!strncmp(cmd, "TITLE_PAUSE_", 12)) {
+        if (gc_service_features_retiring()) return fail("input_release_uncertain", NULL, out, cap);
+        return title_pause_command(cmd, arg, out, cap);
+    }
     int controller_result = gc_controller_command(feat_config, cmd, arg, out, cap);
     if (controller_result <= 0) return controller_result;
     if (!strcmp(cmd, "CONSOLE_ID")) return *arg ? fail("unexpected_argument", NULL, out, cap) : console_id(out, cap);
