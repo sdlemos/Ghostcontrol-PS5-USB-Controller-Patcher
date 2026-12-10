@@ -722,15 +722,19 @@ static int on_ready(void *ud, int source, const GcBtOrigin *origin, const GcBtCo
     int slot;
     (void)ud;
     if (source < 0 || source >= GC_BT_MAX_PADS || !controller || !origin_valid(origin)) return -1;
+    const int ds4 = ds4_is_compatible_vidpid(controller->vid, controller->pid) ||
+        !strcmp(controller->profile, "DualShock 4") || !strcmp(controller->profile, "ds4");
     GcHidLayout portable = {0};
-    if (controller->instance_transport == GC_INSTANCE_TRANSPORT_CLASSIC &&
+    if (!ds4 && controller->instance_transport == GC_INSTANCE_TRANSPORT_CLASSIC &&
         controller->instance_proof == GC_INSTANCE_PROOF_CLASSIC_PEER &&
         controller->vid && controller->pid && !strcmp(controller->profile, "Generic HID") &&
         controller->desc_len > 0 && controller->desc_len <= (int)sizeof controller->desc &&
         !gc_hid_parse_descriptor(controller->desc, (size_t)controller->desc_len, &portable) &&
         gc_autocompat_single_input(&portable, portable.input_report_id)) {
+        gc_hid_set_device(&portable, controller->vid, controller->pid);
         unsigned size = 0;
-        if (!EVP_Digest(controller->desc, (size_t)controller->desc_len, portable.descriptor_sha256,
+        if (portable.ps3_gh_guitar || portable.dualshock3_layout || portable.ps2_twin_usb ||
+            !EVP_Digest(controller->desc, (size_t)controller->desc_len, portable.descriptor_sha256,
             &size, EVP_sha256(), NULL) || size != sizeof portable.descriptor_sha256)
             memset(portable.descriptor_sha256, 0, sizeof portable.descriptor_sha256);
     }
@@ -781,10 +785,7 @@ static int on_ready(void *ud, int source, const GcBtOrigin *origin, const GcBtCo
              controller->addr[3], controller->addr[4], controller->addr[5]);
     /* Host profile is a display name, not a persisted protocol token. BT
      * controllers otherwise arrive through HID, not USB Xbox GIP/XUSB. */
-    snprintf(info->protocol, sizeof info->protocol, "%s",
-             ds4_is_compatible_vidpid(controller->vid, controller->pid) ||
-             !strcmp(controller->profile, "DualShock 4") ||
-             !strcmp(controller->profile, "ds4") ? "ds4" : "hid");
+    snprintf(info->protocol, sizeof info->protocol, "%s", ds4 ? "ds4" : "hid");
     snprintf(info->name, sizeof info->name, "%s", controller->profile);
     snprintf(info->transport, sizeof info->transport, "bluetooth");
     source_hid_layout[slot] = portable;
@@ -844,8 +845,8 @@ static void on_frame(void *ud, int slot, const GcBtOrigin *origin, const GcBtPad
         ++sample_sequence[slot];
         last_valid[slot] = binding_observed[slot] = 1;
         source_info[slot].input_available = 1;
+        if (raw && length > 0) raw_sample(slot, raw, (size_t)length);
         if (raw && length > 0 && length <= GC_SERVICE_REPORT_MAX) {
-            raw_sample(slot, raw, (size_t)length);
             const GcHidLayout *layout = &source_hid_layout[slot];
             const uint8_t report_id = layout->numbered ? raw[0] : 0;
             if (gc_autocompat_single_input(layout, report_id)) {

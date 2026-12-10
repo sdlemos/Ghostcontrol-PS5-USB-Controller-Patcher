@@ -31,6 +31,7 @@ forget = extract_function(source, 'int db_forget(')
 store = source[source.index('static int db_make_parent('):source.index('static void db_load(')]
 start = extract_function(source, 'static void start_inquiry(')
 security = extract_function(source, 'static int classic_security_step(')
+auth_refused = extract_function(source, 'static void classic_auth_refused(')
 frame_dispatch = extract_function(source, 'void link_input(')
 status = source.split('if (len >= 6 && le16(ev + 4) == OP_INQUIRY) {', 1)[1].split(
     '\n        /* A refused Inquiry Cancel', 1)[0]
@@ -60,6 +61,7 @@ STORE
 FORGET
 START
 SECURITY
+AUTH_REFUSED
 int slot_of(host_t *h, const link_t *l) { return (int)(l - h->links); }
 static host_origin captured_origin(host_t *h, const link_t *l) {
     (void)h; (void)l;
@@ -184,6 +186,19 @@ int main(void) {
     assert(!classic_security_step(&state.host, &other, 2000));
     assert(!other.auth_sent && sends == 5);
 
+    state.host.links[0] = (link_t){.used=1, .connected=1, .auth_sent=1, .t_conn=2000};
+    state.host.links[1] = (link_t){.used=1, .connected=1, .auth_sent=1};
+    state.host.links[2] = (link_t){.used=1, .connected=1, .le=1, .auth_sent=1};
+    state.host.links[3] = (link_t){.used=1, .connected=1, .auth_ok=1, .enc_sent=1};
+    classic_auth_refused(&state.host, 0x0c);
+    assert(state.host.links[0].auth_sent && state.host.links[1].auth_sent);
+    state.host.links[1].auth_ok = 1;
+    clock_ms = 2001;
+    classic_auth_refused(&state.host, 0x0c);
+    assert(!state.host.links[0].auth_sent && state.host.links[0].t_conn == 2000);
+    assert(state.host.links[0].security_retry_at == 2501);
+    assert(state.host.links[2].auth_sent && state.host.links[3].enc_sent);
+
     const pad_profile fake_profile = {.parse = parse_test_pad};
     state.qualified = 1;
     state.host.links[0] = (link_t){.used=1, .connected=1, .ready=1, .prof=&fake_profile};
@@ -207,7 +222,7 @@ int main(void) {
     assert(rmdir(work) == 0);
     return 0;
 }
-'''.replace('LAYOUT', layout).replace('FIND', find).replace('STORE', store).replace('FORGET', forget).replace('START', start).replace('SECURITY', security).replace('FRAME_DISPATCH', frame_dispatch).replace('STATUS', status)
+'''.replace('LAYOUT', layout).replace('FIND', find).replace('STORE', store).replace('FORGET', forget).replace('START', start).replace('SECURITY', security).replace('AUTH_REFUSED', auth_refused).replace('FRAME_DISPATCH', frame_dispatch).replace('STATUS', status)
 
 with tempfile.TemporaryDirectory(prefix='ghostcontrol-tests-') as directory:
     work = Path(directory)

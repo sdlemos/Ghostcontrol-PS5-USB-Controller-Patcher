@@ -37,6 +37,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <unistd.h>
+#include <openssl/evp.h>
 #include <time.h>
 
 #define PAD_PATH "app-pad-0"
@@ -514,6 +515,32 @@ static int autocompat_load(const char *path, GcAutoProfile *entry)
     }
     if (close(fd)) return -1;
     return gc_autocompat_parse(data, length, entry);
+}
+
+/* The saved slot is private to the service. A receipt binds the shortcut to
+ * the exact declarative profile the user confirmed, including its transport. */
+static int autocompat_receipt(const char *path, const char *data, size_t length, int save)
+{
+    char receipt_path[1340], expected[65], stored[65];
+    uint8_t hash[32];
+    unsigned hash_size = 0;
+    const int n = snprintf(receipt_path, sizeof receipt_path, "%s.confirmed", path);
+    if (n < 0 || (size_t)n >= sizeof receipt_path ||
+        !EVP_Digest(data, length, hash, &hash_size, EVP_sha256(), NULL) ||
+        hash_size != sizeof hash || gc_ipc_hex_encode(hash, sizeof hash, expected, sizeof expected))
+        return -1;
+    if (save) return gc_replace_private_regular(receipt_path, expected, sizeof expected - 1);
+    const int fd = gc_open_private_regular(receipt_path, O_RDONLY, 0);
+    if (fd < 0) return -1;
+    size_t used = 0;
+    while (used < sizeof stored) {
+        const ssize_t bytes = read(fd, stored + used, sizeof stored - used);
+        if (bytes < 0 && errno == EINTR) continue;
+        if (bytes < 0) { close(fd); return -1; }
+        if (!bytes) break;
+        used += (size_t)bytes;
+    }
+    return close(fd) || used != sizeof expected - 1 || memcmp(expected, stored, used) ? -1 : 0;
 }
 
 static int autocompat_metadata(const char *arg)
@@ -1210,6 +1237,7 @@ static const char *autocompat_change(const char *cmd, const char *arg)
     if (preview || incoming || saved) {
         if (*arg) return "unexpected_argument";
         GcAutoProfile entry = {.key = key};
+        int confirmed_local = 0;
         if (preview) {
             snprintf(entry.brand, sizeof entry.brand, "Unknown");
             snprintf(entry.model, sizeof entry.model, "%s %04x %04x",
@@ -1225,6 +1253,11 @@ static const char *autocompat_change(const char *cmd, const char *arg)
             if (autocompat_path(path, sizeof path, &key, incoming ? "incoming.profile" : NULL) ||
                 autocompat_load(path, &entry)) return "profile_file_missing_or_invalid";
             if (!gc_autocompat_same(&key, &entry.key)) return "profile_does_not_match_this_controller";
+            if (saved) {
+                char portable[GC_AUTOCOMPAT_TEXT_MAX];
+                const int size = gc_autocompat_serialize(&entry, portable, sizeof portable);
+                confirmed_local = size > 0 && !autocompat_receipt(path, portable, (size_t)size, 0);
+            }
         }
         ScePadData mapped;
         if (!gc_autocompat_matches_layout(&entry, &layout) ||
@@ -1236,7 +1269,7 @@ static const char *autocompat_change(const char *cmd, const char *arg)
         auto_lab.mapped = mapped;
         auto_lab.available = auto_lab.open = 1;
         auto_lab.imported = !preview;
-        auto_lab.locally_saved = saved;
+        auto_lab.locally_saved = confirmed_local;
         auto_lab.metadata_set = !preview;
         auto_lab.sequence = sequence;
         return NULL;
@@ -1304,6 +1337,8 @@ static const char *autocompat_change(const char *cmd, const char *arg)
     if (!share) {
         auto_lab.keep_trial = 1;
         auto_saved_matches = 1;
+        if (autocompat_receipt(path, data, (size_t)length, 1))
+            log_line("AutoCompat: local profile saved; confirmation receipt could not be written");
     }
     return NULL;
 }

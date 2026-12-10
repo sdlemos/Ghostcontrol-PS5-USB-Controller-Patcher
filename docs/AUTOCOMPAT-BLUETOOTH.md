@@ -8,10 +8,10 @@
 
 ## Alterações
 
-- O serviço só marca um comando de segurança como enviado quando o transporte o aceita. Recusas da solicitação de autenticação e de criptografia recebem espera curta e nova tentativa dentro do prazo original da conexão. Na reconexão de DS4 Sony conhecidos, a autenticação pode começar logo após abrir o enlace.
+- O serviço só marca um comando de segurança como enviado quando o transporte o aceita. Falhas no envio e falhas de criptografia atribuídas ao próprio enlace recebem espera curta e nova tentativa dentro do prazo original. Uma resposta sem identificador não reinicia vários enlaces. Na reconexão de DS4 Sony conhecidos, a autenticação pode começar logo após abrir o enlace.
 - O diagnóstico distingue descoberta, autenticação, criptografia e canais HID, e registra VID/PID quando o anúncio fornece essa informação. A segurança da conexão e a criação do dispositivo virtual continuam usando as provas existentes.
 - A aba **Compatibility Lab** oferece pareamento e seleção USB/Bluetooth. Para o modo portátil Bluetooth Classic, o dispositivo precisa estar autenticado, oferecer uma identidade VID/PID e um descritor HID íntegro de relatório único, e enviar um relatório que o decoder aceite. Drivers dedicados seguem disponíveis para remapeamento convencional quando aparecem na lista.
-- O arquivo de perfil distingue USB e Bluetooth Classic. Uma correspondência exata de perfil local salvo permite pular o reaprendizado. O serviço ainda espera a primeira entrada válida da conexão atual antes de permitir confirmação em jogo.
+- O arquivo de perfil distingue USB e Bluetooth Classic. Uma correspondência exata de perfil local salvo com comprovante de confirmação válido permite pular o reaprendizado. O serviço ainda espera a primeira entrada válida da conexão atual antes de permitir confirmação em jogo.
 - O arquivo exportado pode ser compartilhado e importado em outro console com esta beta. O catálogo remoto assinado e o envio pelo aplicativo continuam em uma etapa própria.
 
 ## Teste no PS5

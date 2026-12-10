@@ -1501,6 +1501,25 @@ static void close_named_existing_link(host_t *h, link_t *l, unsigned handle)
              addr_str(l->addr), handle);
 }
 
+static void classic_auth_refused(host_t *h, unsigned status)
+{
+    link_t *candidate = NULL;
+    for (int i = 0; i < HOST_MAX_PADS; ++i) {
+        link_t *l = &h->links[i];
+        if (!l->used || !l->connected || l->le || l->disconnecting || !l->auth_sent || l->auth_ok)
+            continue;
+        /* No handle came with Command Status. Do not reset a sibling when
+         * multiple owned links await authentication. */
+        if (candidate) return;
+        candidate = l;
+    }
+    if (!candidate) return;
+    candidate->auth_sent = 0;
+    candidate->security_retry_at = now_ms() + T_SECURITY_RETRY;
+    log_line("pad %s: authentication request refused (status %#04x), waiting to retry",
+             addr_str(candidate->addr), status);
+}
+
 static void on_event(host_t *h, const unsigned char *ev, int len)
 {
     unsigned char p[32];
@@ -1545,7 +1564,7 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         if (len >= 17) on_found(h, ev + 3, ev + 17, len - 17);
         break;
 
-    case 0x04:  /* Connection Request: addr, class, link type */
+    case 0x04: {  /* Connection Request: addr, class, link type */
         if (len < 12 || ev[11] != 1) break;
         {
             db_rec *r = db_find(h, ev + 2);
@@ -1576,6 +1595,7 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         }
         log_line("pad %s: reconnecting", addr_str(ev + 2));
         break;
+    }
 
     case 0x03:  /* Connection Complete: status, handle, addr, type, enc */
         if (len < 13 || !(l = link_by_addr(h, ev + 5)) || l->connected) break;
@@ -1743,20 +1763,12 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
                     link_free(h, l);
                 }
             }
-        } else if (le16(ev + 4) == OP_AUTH_REQUESTED || le16(ev + 4) == OP_SET_ENCRYPTION) {
-            /* Command Status contains no handle. Limit recovery to Classic
-             * links awaiting this stage and leave their setup deadline intact. */
-            const int auth = le16(ev + 4) == OP_AUTH_REQUESTED;
-            for (i = 0; i < HOST_MAX_PADS; i++) {
-                l = &h->links[i];
-                if (!l->used || !l->connected || l->le || l->disconnecting) continue;
-                int *sent = auth ? &l->auth_sent : &l->enc_sent;
-                if (!*sent || (auth ? l->auth_ok : l->enc_on)) continue;
-                *sent = 0;
-                l->security_retry_at = now_ms() + T_SECURITY_RETRY;
-                log_line("pad %s: %s request refused (status %#04x), waiting to retry",
-                         addr_str(l->addr), auth ? "authentication" : "encryption", ev[2]);
-            }
+        } else if (le16(ev + 4) == OP_AUTH_REQUESTED) {
+            classic_auth_refused(h, ev[2]);
+        } else if (le16(ev + 4) == OP_SET_ENCRYPTION) {
+            /* Only the handle-bearing Encryption Change can schedule a
+             * retry on a specific link. The radio is shared. */
+            log_line("controller: encryption command refused (status %#04x)", ev[2]);
         }
         break;
 

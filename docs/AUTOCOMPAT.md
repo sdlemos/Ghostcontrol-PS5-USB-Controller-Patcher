@@ -9,7 +9,7 @@ O assistente está na aba **Compatibility Lab**. O ensaio portátil cobre USB HI
 3. Selecione **Testar mapeamento** e depois **Testar próximo** até completar os itens. Um botão precisa aparecer no painel e voltar a soltar. Um analógico precisa chegar aos extremos e voltar ao neutro. A prévia usa relatórios novos da mesma conexão.
 4. Selecione **Testar no PS5**. A saída virtual existente precisa estar pronta, com usuário e slot válidos. Quando aparecer **Entrada virtual aceita**, verifique o comportamento em um jogo. Volte e selecione **Funcionou no jogo** quando tiver conferido o resultado.
 5. Informe a marca, o modelo e a revisão comercial separados por vírgula, por exemplo `Marca,Modelo,V2`. Use o dado comum ao modelo. O número de série individual não é necessário.
-6. **Salvar neste PS5** cria um arquivo para a impressão digital daquele controle. Na próxima conexão, selecione o controle e **Usar perfil salvo** para testar diretamente a saída no PS5. **Reverter** desativa o mapa de ensaio na conexão atual.
+6. **Salvar neste PS5** cria um arquivo para a impressão digital daquele controle. Na próxima conexão, selecione o controle e **Usar perfil salvo** para testar diretamente a saída no PS5. Um arquivo sem comprovante local válido passa pela verificação dos comandos. **Reverter** desativa o mapa de ensaio na conexão atual.
 
 Quando um arquivo de teste for recebido de outra pessoa, coloque-o em
 `/data/ghostcontrol/autocompat/incoming.profile` e use **Importar perfil de teste**.
