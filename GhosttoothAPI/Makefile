@@ -59,6 +59,7 @@ SOURCES := \
 	$(SRC)/gc_connection_notices.c \
 	$(SRC)/gc_console_id.c \
 	$(SRC)/gc_setup.c \
+	$(SRC)/gc_autocompat.c \
 	$(SRC)/gc_hid.c \
 	$(SRC)/gc_rawmap.c \
 	$(SRC)/gc_bluetooth.c \
@@ -146,7 +147,7 @@ GC_CA_BUNDLE ?= $(PORTS)/etc/ca-bundle.crt
 
 CFLAGS := -std=c11 -D_DEFAULT_SOURCE= -Wall -Wextra -Wshadow -Werror -O2 -fPIC \
 	-fno-stack-protector -ffunction-sections -fdata-sections \
-	-D__PROSPERO__ $(VARIANT_CFLAGS) -DGC_VPAD_RUMBLE_READBACK=$(RUMBLE_READBACK) -DGC_APP_SERVICE_PORT=$(PORT) -DGC_IPC_BIND_LAN=1 \
+	-D__PROSPERO__ -DGC_AUTOCOMPAT_USB=1 $(VARIANT_CFLAGS) -DGC_VPAD_RUMBLE_READBACK=$(RUMBLE_READBACK) -DGC_APP_SERVICE_PORT=$(PORT) -DGC_IPC_BIND_LAN=1 \
 	-I$(SRC) -I$(SRC)/bt -I$(PORTS)/include \
 	-DGC_CA_BUNDLE_PATH=\"$(GC_CA_BUNDLE)\"
 

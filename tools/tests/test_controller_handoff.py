@@ -32,6 +32,8 @@ static int bt_owned[HOST_MAX_PADS], usb_owned[HOST_MAX_PADS];
 static int want_remove[HOST_MAX_PADS], want_add[HOST_MAX_PADS];
 static int retirement_pending[HOST_MAX_PADS];
 static uint64_t sample_sequence[HOST_MAX_PADS];
+static GcHidLayout source_hid_layout[HOST_MAX_PADS];
+PRODUCTION_AUTOCOMPAT_STORAGE
 static uint64_t slot_epoch[HOST_MAX_PADS], policy_generation[HOST_MAX_PADS];
 static pad_state last_state[HOST_MAX_PADS];
 static long add_retry_at[HOST_MAX_PADS];
@@ -126,6 +128,7 @@ static void set_up_three_running_controllers(void)
         sent_buttons[i] = sent_reports[i] = 0;
     }
     memset(handoff_routes, 0, sizeof handoff_routes);
+    memset(auto_source, 0, sizeof auto_source);
     handoff_request.from = (GcHandoffEndpoint){0, 41};
     handoff_request.to = (GcHandoffEndpoint){2, 43};
     handoff_request.standby_only = 0;
@@ -333,6 +336,25 @@ static void unavailable_standby_cannot_claim_the_virtual_device(void)
     assert(gc_handoff_step(&route, samples) == GC_HANDOFF_REMOVE);
 }
 
+static void trial_waits_for_accepted_neutral_and_new_input(void)
+{
+    set_up_three_running_controllers();
+    GcAutoSource *trial = &auto_source[0];
+    trial->neutral_pending = 1;
+    sample_sequence[0] = 8;
+    reject_neutral = 1;
+    push_sources();
+    assert(trial->neutral_pending);
+    reject_neutral = 0;
+    push_sources();
+    assert(!trial->neutral_pending && trial->neutral_sequence == 8 && sent_buttons[0] == 0);
+    push_sources();
+    assert(sent_buttons[0] == 0);
+    ++sample_sequence[0];
+    push_sources();
+    assert(sent_buttons[0] == last_state[0].buttons);
+}
+
 int main(void)
 {
     only_the_confirmed_duplicate_is_removed();
@@ -348,6 +370,7 @@ int main(void)
     route_retirement_clears_live_flags_before_releasing_sources();
     standby_takes_over_only_when_the_active_connection_is_lost();
     unavailable_standby_cannot_claim_the_virtual_device();
+    trial_waits_for_accepted_neutral_and_new_input();
     return 0;
 }
 '''
@@ -358,6 +381,9 @@ features = (root / "core/src/gc_service_features.c").read_text()
 start = features.index("const int display_slot =", features.index("static int handoff_options("))
 picker_label = features[start:features.index("\n        struct json_object *item", start)]
 source = source.replace("PRODUCTION_PICKER_LABEL", picker_label)
+auto_start = injector.index("typedef struct {\n    GcAutoKey key;")
+auto_end = injector.index(";", injector.index("static GcAutoSource auto_source", auto_start)) + 1
+source = source.replace("PRODUCTION_AUTOCOMPAT_STORAGE", injector[auto_start:auto_end])
 source = source.replace("PRODUCTION_FUNCTIONS", slot_unused + "\n\n" + "\n\n".join(map(production_function, (
     "static int handoff_for_source(", "static void restore_independent_source(",
     "static void retire_handoff(", "static int handoff_owns_anchor(",
@@ -369,8 +395,11 @@ source = source.replace("PRODUCTION_FUNCTIONS", slot_unused + "\n\n" + "\n\n".jo
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     (work / "test.c").write_text(source)
-    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I",
-                    str(root / "core/src"), "test.c", "-o", "test"], cwd=work, check=True)
+    src = root / "core/src"
+    subprocess.run(["cc", "-std=c11", "-D_DEFAULT_SOURCE", "-Wall", "-Wextra", "-Werror", "-I",
+                    str(src), "test.c", *(str(src / name) for name in
+                        ("gc_autocompat.c", "gc_hid.c", "gc_profile.c", "gc_ini.c", "gc_rawmap.c")),
+                    "-lm", "-o", "test"], cwd=work, check=True)
     subprocess.run([str(work / "test")], cwd=work, check=True)
 
 print("PASS: controller handoff requires neutral and fresh input from the exact selected connection")

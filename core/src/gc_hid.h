@@ -26,6 +26,7 @@ typedef struct {
     int numbered;
     unsigned axes;
     unsigned features;
+    uint8_t descriptor_sha256[32];
     /* GH5-specific default button order; HID usages/profile data stay intact. */
     int ps3_gh_guitar;
     int dualshock3_layout;

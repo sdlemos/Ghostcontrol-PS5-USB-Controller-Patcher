@@ -7,6 +7,7 @@
 #include "gc_service_features.h"
 #include "gc_connection_notices.h"
 #include "gc_service_session_private.h"
+#include "gc_file_safety.h"
 #include "gc_bluetooth.h"
 #include "gc_service_inject.h"
 #include "gc_service_output.h"
@@ -33,6 +34,9 @@
 #include <strings.h>
 #include <stdatomic.h>
 #include <limits.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <unistd.h>
 #include <time.h>
 
 #define PAD_PATH "app-pad-0"
@@ -74,6 +78,27 @@ static char draft_controller_id[GC_PROFILE_ID_MAX], draft_profile_id[GC_PROFILE_
 /* Owned by feat_mu, on the same setup draft as the physical sample. */
 static GcSetupTrace setup_trace;
 static int setup_trace_target;
+static uint64_t setup_learning_sequence;
+static uint64_t auto_offer_connection;
+static GcAutoKey auto_offer_key;
+static int auto_offer_matches;
+static int setup_portable_learning;
+static struct {
+    GcAutoProfile entry;
+    GcAutoCheck check;
+    ScePadData mapped;
+    uint32_t tested_buttons, tested_axes;
+    uint64_t sequence;
+    int open, available, imported, target, metadata_set, confirmed;
+    int axis_center, axis_low, axis_high, keep_trial;
+} auto_lab;
+static void autocompat_close(void)
+{
+    if (auto_lab.open && !auto_lab.keep_trial)
+        (void)gc_service_inject_autocompat_trial(&feat_setup_source, NULL);
+    memset(&auto_lab, 0, sizeof auto_lab);
+    auto_lab.target = -1;
+}
 
 static void setup_trace_finish(const char *reason)
 {
@@ -125,10 +150,12 @@ static void setup_trace_record(uint64_t now, const ScePadData *input,
 static void discard_draft(void)
 {
     setup_trace_finish("draft_closed");
+    autocompat_close();
     gc_stick_calibration_cancel(&feat_calibration);
     memset(&feat_setup, 0, sizeof feat_setup); feat_setup.target = -1;
     memset(&feat_setup_source, 0, sizeof feat_setup_source);
     feat_setup_source_valid = feat_setup_input_ok = draft_instance = 0;
+    setup_portable_learning = 0;
     draft_epoch = 0; draft_controller_id[0] = draft_profile_id[0] = 0;
 }
 void gc_service_features_instance_policy_invalidated(GcInstanceInvalidationReason reason, uint64_t generation)
@@ -322,6 +349,190 @@ static int setup_source_current(void)
     return 0;
 }
 
+static int autocompat_read(GcAutoKey *key, GcHidLayout *layout,
+                           uint8_t raw[GC_SERVICE_REPORT_MAX], uint64_t *sequence)
+{
+    return feat_setup_source_valid && gc_service_inject_autocompat_read(
+        &feat_setup_source, key, layout, raw, sequence);
+}
+
+static int autocompat_all_tested(void)
+{
+    uint32_t buttons = 0, axes = 0;
+    for (int i = 0; i < GC_BUTTON_INPUT15; ++i)
+        if (auto_lab.entry.profile.hid_buttons[i].present) buttons |= 1u << i;
+    for (int i = 0; i < GC_AXIS_COUNT; ++i)
+        if (auto_lab.entry.profile.hid_axes[i].present) axes |= 1u << i;
+    return auto_lab.open && (buttons || axes) && buttons == auto_lab.tested_buttons &&
+        axes == auto_lab.tested_axes;
+}
+
+static void autocompat_feed(const GcAutoKey *key, const GcHidLayout *layout,
+                            const uint8_t *raw, uint64_t sequence)
+{
+    if (!auto_lab.open || sequence <= auto_lab.sequence) return;
+    auto_lab.sequence = sequence;
+    auto_lab.available = gc_autocompat_map(&auto_lab.entry, key, layout, raw,
+                                           key->report_length, &auto_lab.mapped);
+    if (!auto_lab.available) {
+        auto_lab.tested_buttons = auto_lab.tested_axes = 0;
+        auto_lab.confirmed = 0;
+        auto_lab.target = -1;
+        return;
+    }
+    if (auto_lab.target < 0) return;
+    if (auto_lab.target < GC_SETUP_AXIS_BASE) {
+        gc_autocompat_check_feed(&auto_lab.check, sequence, auto_lab.mapped.buttons);
+        if (!auto_lab.check.passed) return;
+        auto_lab.tested_buttons |= 1u << auto_lab.target;
+    } else {
+        const uint8_t axes[] = {auto_lab.mapped.leftStick.x, auto_lab.mapped.leftStick.y,
+            auto_lab.mapped.rightStick.x, auto_lab.mapped.rightStick.y,
+            auto_lab.mapped.analogButtons.l2, auto_lab.mapped.analogButtons.r2};
+        const int index = auto_lab.target - GC_SETUP_AXIS_BASE;
+        const int trigger = index >= GC_AXIS_L2;
+        const int value = axes[index];
+        const int neutral = trigger ? value <= 16 : value >= 116 && value <= 140;
+        if (!auto_lab.axis_center) {
+            auto_lab.axis_center = neutral;
+            return;
+        }
+        if (!trigger && value <= 16) auto_lab.axis_low = 1;
+        if (value >= 239) auto_lab.axis_high = 1;
+        if (!neutral || !auto_lab.axis_high || (!trigger && !auto_lab.axis_low)) return;
+        auto_lab.tested_axes |= 1u << index;
+    }
+    auto_lab.target = -1;
+}
+
+static int autocompat_path(char *path, size_t size, const GcAutoKey *key, const char *name);
+static int autocompat_load(const char *path, GcAutoProfile *entry);
+
+static void autocompat_view(struct json_object *response, int leased)
+{
+    struct json_object *o = json_object_new_object();
+    if (!o) return;
+    GcAutoKey key;
+    GcHidLayout layout;
+    uint8_t raw[GC_SERVICE_REPORT_MAX];
+    uint64_t sequence = 0;
+    const int eligible = leased && autocompat_read(&key, &layout, raw, &sequence);
+    const int current = eligible && auto_lab.open && gc_autocompat_same(&key, &auto_lab.entry.key);
+    if (eligible && !auto_lab.open &&
+        (auto_offer_connection != feat_setup_source.connection_generation ||
+         !gc_autocompat_same(&auto_offer_key, &key))) {
+        char path[1300];
+        GcAutoProfile checked;
+        auto_offer_connection = feat_setup_source.connection_generation;
+        auto_offer_key = key;
+        auto_offer_matches = !autocompat_path(path, sizeof path, &key, "incoming.profile") &&
+            !autocompat_load(path, &checked) && gc_autocompat_same(&key, &checked.key) &&
+            gc_autocompat_matches_layout(&checked, &layout);
+    }
+    json_object_object_add(o, "candidate_available", json_object_new_boolean(
+        eligible && !auto_lab.open && auto_offer_matches));
+    json_object_object_add(o, "eligible", json_object_new_boolean(eligible));
+    json_object_object_add(o, "trial_loaded", json_object_new_boolean(eligible &&
+        gc_service_inject_autocompat_active(&feat_setup_source) != 0));
+    json_object_object_add(o, "open", json_object_new_boolean(auto_lab.open && leased));
+    json_object_object_add(o, "current", json_object_new_boolean(current));
+    if (auto_lab.open && leased) {
+        json_object_object_add(o, "brand", json_object_new_string(auto_lab.entry.brand));
+        json_object_object_add(o, "model", json_object_new_string(auto_lab.entry.model));
+        json_object_object_add(o, "revision", json_object_new_string(auto_lab.entry.revision));
+        json_object_object_add(o, "origin", json_object_new_string(auto_lab.imported ? "file" : "draft"));
+        json_object_object_add(o, "all_tested", json_object_new_boolean(current && autocompat_all_tested()));
+        json_object_object_add(o, "trial", json_object_new_int(current ?
+            gc_service_inject_autocompat_active(&feat_setup_source) : 0));
+        json_object_object_add(o, "target", json_object_new_string(auto_lab.target >= 0 ?
+            gc_setup_target_name(auto_lab.target) : ""));
+        json_object_object_add(o, "pressed", json_object_new_boolean(current && auto_lab.check.pressed));
+        json_object_object_add(o, "confirmed", json_object_new_boolean(current && auto_lab.confirmed));
+        json_object_object_add(o, "buttons", json_object_new_int64(current && auto_lab.available ?
+            auto_lab.mapped.buttons : 0));
+        char names[192] = "";
+        size_t used = 0;
+        for (int i = 0; current && auto_lab.available && i < GC_BUTTON_INPUT15; ++i) {
+            if (!(auto_lab.mapped.buttons & gc_button_mask((GcButton)i))) continue;
+            int count = snprintf(names + used, sizeof names - used, "%s%s",
+                                 used ? " + " : "", gc_button_name((GcButton)i));
+            if (count < 0 || (size_t)count >= sizeof names - used) break;
+            used += (size_t)count;
+        }
+        json_object_object_add(o, "buttons_text", json_object_new_string(names));
+        char axes[112] = "";
+        if (current && auto_lab.available)
+            snprintf(axes, sizeof axes, "LX %u  LY %u  RX %u  RY %u  L2 %u  R2 %u",
+                auto_lab.mapped.leftStick.x, auto_lab.mapped.leftStick.y,
+                auto_lab.mapped.rightStick.x, auto_lab.mapped.rightStick.y,
+                auto_lab.mapped.analogButtons.l2, auto_lab.mapped.analogButtons.r2);
+        json_object_object_add(o, "axes_text", json_object_new_string(axes));
+        const char *reason = !current ? "Formato diferente ou controle desconectado." : "";
+        json_object_object_add(o, "message", json_object_new_string(reason));
+    }
+    json_object_object_add(response, "autocompat", o);
+}
+
+static int autocompat_path(char *path, size_t size, const GcAutoKey *key, const char *name)
+{
+    const char *root = gc_config_root(feat_config);
+    char dir[1024];
+    int n = root ? snprintf(dir, sizeof dir, "%s/autocompat", root) : -1;
+    if (n < 0 || (size_t)n >= sizeof dir || gc_ensure_real_directory_tree(dir, 0700)) return -1;
+    if (name) {
+        n = snprintf(path, size, "%s/%s", dir, name);
+    } else {
+        char hash[65];
+        if (gc_ipc_hex_encode(key->descriptor, sizeof key->descriptor, hash, sizeof hash)) return -1;
+        n = snprintf(path, size, "%s/usb-%04x-%04x-%u-%u-%u-%s.profile",
+            dir, key->vid, key->pid, key->interface_number, key->report_id, key->report_length, hash);
+    }
+    return n < 0 || (size_t)n >= size ? -1 : 0;
+}
+
+static int autocompat_load(const char *path, GcAutoProfile *entry)
+{
+    char data[GC_AUTOCOMPAT_TEXT_MAX];
+    int fd = gc_open_private_regular(path, O_RDONLY, 0);
+    if (fd < 0) return -1;
+    size_t length = 0;
+    while (length < sizeof data) {
+        ssize_t n = read(fd, data + length, sizeof data - length);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { close(fd); return -1; }
+        if (!n) break;
+        length += (size_t)n;
+    }
+    if (close(fd)) return -1;
+    return gc_autocompat_parse(data, length, entry);
+}
+
+static int autocompat_metadata(const char *arg)
+{
+    char decoded[GC_AUTOCOMPAT_LABEL_MAX * 3 + 2];
+    size_t length = 0;
+    if (gc_ipc_hex_decode(arg, decoded, sizeof decoded - 1, &length) ||
+        memchr(decoded, 0, length)) return -1;
+    decoded[length] = 0;
+    char *model = strchr(decoded, ',');
+    if (!model) return -1;
+    *model++ = 0;
+    char *revision = strchr(model, ',');
+    if (!revision) return -1;
+    *revision++ = 0;
+    GcAutoProfile updated = auto_lab.entry;
+    if (strlen(decoded) >= sizeof updated.brand || strlen(model) >= sizeof updated.model ||
+        strlen(revision) >= sizeof updated.revision) return -1;
+    memcpy(updated.brand, decoded, strlen(decoded) + 1);
+    memcpy(updated.model, model, strlen(model) + 1);
+    memcpy(updated.revision, revision, strlen(revision) + 1);
+    char validated[GC_AUTOCOMPAT_TEXT_MAX];
+    if (gc_autocompat_serialize(&updated, validated, sizeof validated) < 0) return -1;
+    auto_lab.entry = updated;
+    auto_lab.metadata_set = 1;
+    return 0;
+}
+
 static int pad_fresh(uint64_t now)
 {
     ScePadData data;
@@ -350,10 +561,33 @@ static int pad_fresh(uint64_t now)
              * report: the learner derives discrete bits from it (and uses it
              * for wake/release), which is what makes an unknown pad mappable
              * without shipping a new app. */
-            gc_setup_feed_input(&feat_setup, feat_setup.path, &input, now);
-            if (raw_length)
-                gc_setup_feed_raw(&feat_setup, feat_setup.path, raw, raw_length,
-                                  &input, now);
+            GcAutoKey auto_key;
+            GcHidLayout auto_layout;
+            uint8_t auto_raw[GC_SERVICE_REPORT_MAX];
+            uint64_t auto_sequence = 0;
+            const int portable = autocompat_read(&auto_key, &auto_layout, auto_raw, &auto_sequence) &&
+                auto_sequence == sequence;
+            if (auto_lab.open) {
+                if (portable) autocompat_feed(&auto_key, &auto_layout, auto_raw, auto_sequence);
+                else {
+                    auto_lab.available = 0;
+                    auto_lab.confirmed = 0;
+                    auto_lab.tested_buttons = auto_lab.tested_axes = 0;
+                    auto_lab.target = -1;
+                }
+            } else if (setup_portable_learning && portable) {
+                if (sequence != setup_learning_sequence) {
+                    setup_learning_sequence = sequence;
+                    (void)gc_setup_feed_hid(&feat_setup, feat_setup.path, &auto_layout,
+                                           auto_raw, auto_key.report_length, &input, now);
+                } else gc_setup_tick(&feat_setup, now);
+            } else if (setup_portable_learning) {
+                gc_setup_tick(&feat_setup, now);
+            } else {
+                gc_setup_feed_input(&feat_setup, feat_setup.path, &input, now);
+                if (raw_length)
+                    gc_setup_feed_raw(&feat_setup, feat_setup.path, raw, raw_length, &input, now);
+            }
             /* Diagnostic: the raw report layout is device-specific and the
              * learner's byte window is a heuristic, so record what actually
              * arrives (once a second) while a draft is open. */
@@ -892,6 +1126,7 @@ static int setup_status(char *out, size_t cap, int with_input)
     json_object_object_add(o, "ok", json_object_new_boolean(1));
     json_object_object_add(o, "active", json_object_new_boolean(active));
     calibration_view(o, active && leased);
+    autocompat_view(o, active && leased);
     json_object_object_add(o, "trace_active", json_object_new_boolean(setup_trace.generation != 0));
     json_object_object_add(o, "source_valid", json_object_new_boolean(active && feat_setup_source_valid));
     json_object_object_add(o, "source_connection_generation", json_object_new_uint64(
@@ -924,6 +1159,149 @@ static int setup_status(char *out, size_t cap, int with_input)
     if (leased) draft_consumer_release();
     pthread_mutex_unlock(&feat_mu);
     return write_json(o, out, cap);
+}
+
+static const char *autocompat_change(const char *cmd, const char *arg)
+{
+    if (!strcmp(cmd, "SETUP_AUTO_CLOSE")) {
+        if (*arg) return "unexpected_argument";
+        autocompat_close();
+        return NULL;
+    }
+    if (!strcmp(cmd, "SETUP_AUTO_REVERT")) {
+        if (*arg) return "unexpected_argument";
+        if (gc_service_inject_autocompat_trial(&feat_setup_source, NULL)) return "source_changed";
+        auto_lab.keep_trial = auto_lab.confirmed = 0;
+        return NULL;
+    }
+    GcAutoKey key;
+    GcHidLayout layout;
+    uint8_t raw[GC_SERVICE_REPORT_MAX];
+    uint64_t sequence = 0;
+    if (!autocompat_read(&key, &layout, raw, &sequence)) return "usb_hid_fingerprint_unavailable";
+    if (feat_setup.target >= 0 || feat_calibration.stage != GC_STICK_IDLE)
+        return "finish_current_setup_first";
+
+    if (!strcmp(cmd, "SETUP_AUTO_LEARN")) {
+        if (*arg) return "unexpected_argument";
+        if (auto_lab.open) return "close_profile_preview_first";
+        if (!gc_setup_seed_hid(&feat_setup, &layout, raw, key.report_length))
+            return "hid_layout_not_mappable";
+        if (gc_setup_arm(&feat_setup, GC_BUTTON_CROSS, 1, feat_pad_ms)) return "could_not_start_hid_learning";
+        memset(feat_setup.profile.hid_axes, 0, sizeof feat_setup.profile.hid_axes);
+        memset(feat_setup.profile.axes, 0, sizeof feat_setup.profile.axes);
+        feat_setup.learned_axes = 0;
+        setup_portable_learning = 1;
+        setup_learning_sequence = sequence;
+        return NULL;
+    }
+    const int preview = !strcmp(cmd, "SETUP_AUTO_PREVIEW");
+    const int incoming = !strcmp(cmd, "SETUP_AUTO_IMPORT");
+    const int saved = !strcmp(cmd, "SETUP_AUTO_RESTORE");
+    if (preview || incoming || saved) {
+        if (*arg) return "unexpected_argument";
+        GcAutoProfile entry = {.key = key};
+        if (preview) {
+            snprintf(entry.brand, sizeof entry.brand, "Unknown");
+            snprintf(entry.model, sizeof entry.model, "USB %04x %04x", key.vid, key.pid);
+            snprintf(entry.revision, sizeof entry.revision, "Unknown");
+            entry.profile = feat_setup.profile;
+            char portable[GC_AUTOCOMPAT_TEXT_MAX];
+            const int length = gc_autocompat_serialize(&entry, portable, sizeof portable);
+            if (length < 0 || gc_autocompat_parse(portable, (size_t)length, &entry))
+                return "learn_at_least_one_portable_binding";
+        } else {
+            char path[1300];
+            if (autocompat_path(path, sizeof path, &key, incoming ? "incoming.profile" : NULL) ||
+                autocompat_load(path, &entry)) return "profile_file_missing_or_invalid";
+            if (!gc_autocompat_same(&key, &entry.key)) return "profile_does_not_match_this_controller";
+        }
+        ScePadData mapped;
+        if (!gc_autocompat_matches_layout(&entry, &layout) ||
+            !gc_autocompat_map(&entry, &key, &layout, raw, key.report_length, &mapped))
+            return "report_format_unavailable";
+        if (gc_service_inject_autocompat_trial(&feat_setup_source, NULL)) return "source_changed";
+        autocompat_close();
+        auto_lab.entry = entry;
+        auto_lab.mapped = mapped;
+        auto_lab.available = auto_lab.open = 1;
+        auto_lab.imported = !preview;
+        auto_lab.metadata_set = !preview;
+        auto_lab.sequence = sequence;
+        return NULL;
+    }
+    if (!auto_lab.open || !gc_autocompat_same(&key, &auto_lab.entry.key))
+        return "profile_preview_unavailable";
+    if (!strcmp(cmd, "SETUP_AUTO_META"))
+        return autocompat_metadata(arg) ? "enter_brand_model_revision" : NULL;
+    if (!strcmp(cmd, "SETUP_AUTO_TEST")) {
+        int target = -1;
+        if (!strcmp(arg, "next")) {
+            for (int i = 0; i < GC_BUTTON_INPUT15 && target < 0; ++i)
+                if (auto_lab.entry.profile.hid_buttons[i].present &&
+                    !(auto_lab.tested_buttons & (1u << i))) target = i;
+            for (int i = 0; i < GC_AXIS_COUNT && target < 0; ++i)
+                if (auto_lab.entry.profile.hid_axes[i].present &&
+                    !(auto_lab.tested_axes & (1u << i))) target = GC_SETUP_AXIS_BASE + i;
+        } else if (gc_setup_target_from_name(arg, &target)) return "invalid_test";
+        if (target < 0 || target >= GC_SETUP_TARGET_COUNT ||
+            (target >= GC_BUTTON_INPUT15 && target < GC_SETUP_AXIS_BASE)) return "no_pending_test";
+        if ((target < GC_SETUP_AXIS_BASE && !auto_lab.entry.profile.hid_buttons[target].present) ||
+            (target >= GC_SETUP_AXIS_BASE && !auto_lab.entry.profile.hid_axes[target - GC_SETUP_AXIS_BASE].present))
+            return "control_not_mapped_in_this_profile";
+        ScePadData mapped;
+        if (!gc_autocompat_map(&auto_lab.entry, &key, &layout, raw, key.report_length, &mapped))
+            return "report_format_unavailable";
+        auto_lab.target = target;
+        auto_lab.sequence = sequence;
+        auto_lab.confirmed = 0;
+        if (target < GC_SETUP_AXIS_BASE) {
+            auto_lab.tested_buttons &= ~(1u << target);
+            gc_autocompat_check_start(&auto_lab.check, gc_button_mask((GcButton)target), sequence,
+                                       mapped.buttons);
+        } else {
+            auto_lab.tested_axes &= ~(1u << (target - GC_SETUP_AXIS_BASE));
+            auto_lab.axis_center = auto_lab.axis_low = auto_lab.axis_high = 0;
+            memset(&auto_lab.check, 0, sizeof auto_lab.check);
+        }
+        return NULL;
+    }
+    if (*arg) return "unexpected_argument";
+    if (!autocompat_all_tested()) return "test_each_mapped_control_first";
+    if (!strcmp(cmd, "SETUP_AUTO_TRIAL")) {
+        auto_lab.confirmed = auto_lab.keep_trial = 0;
+        return gc_service_inject_autocompat_trial(&feat_setup_source, &auto_lab.entry) ?
+            "virtual_output_not_ready_or_existing_profile_has_priority" : NULL;
+    }
+    if (!strcmp(cmd, "SETUP_AUTO_CONFIRM")) {
+        if (gc_service_inject_autocompat_active(&feat_setup_source) != 2)
+            return "virtual_trial_input_not_accepted";
+        auto_lab.confirmed = 1;
+        return NULL;
+    }
+    const int share = !strcmp(cmd, "SETUP_AUTO_EXPORT");
+    if (!share && strcmp(cmd, "SETUP_AUTO_SAVE")) return "unknown_autocompat_command";
+    if (!auto_lab.confirmed || gc_service_inject_autocompat_active(&feat_setup_source) != 2)
+        return "confirm_gameplay_and_reselect_controller";
+    if (!auto_lab.metadata_set) return "enter_controller_model_information";
+    char path[1300], data[GC_AUTOCOMPAT_TEXT_MAX];
+    int length = gc_autocompat_serialize(&auto_lab.entry, data, sizeof data);
+    if (length < 0 || autocompat_path(path, sizeof path, &key, share ? "contribution.profile" : NULL) ||
+        gc_replace_private_regular(path, data, (size_t)length))
+        return "could_not_save_verified_profile";
+    if (!share) auto_lab.keep_trial = 1;
+    return NULL;
+}
+
+static int autocompat_command(const char *cmd, const char *arg, char *out, size_t cap)
+{
+    pthread_mutex_lock(&feat_mu);
+    int leased = feat_setup.active && draft_consumer_acquire() == 0;
+    const char *error = leased && setup_source_current() ?
+        autocompat_change(cmd, arg) : "select_current_controller_first";
+    if (leased) draft_consumer_release();
+    pthread_mutex_unlock(&feat_mu);
+    return error ? fail(error, NULL, out, cap) : setup_status(out, cap, 0);
 }
 
 static int valid_id(const char *id)
@@ -1023,6 +1401,9 @@ static int setup_begin(const char *arg, char *out, size_t cap)
         pthread_mutex_unlock(&feat_mu);
         return fail("setup_source_changed", "The selected connection changed before setup began", out, cap);
     }
+    autocompat_close();
+    setup_learning_sequence = 0;
+    setup_portable_learning = 0;
     if (feat_setup_source_valid &&
         feat_setup_source.connection_generation == selected.connection_generation)
         gc_setup_rebegin(&feat_setup, &profile, parts[0]);
@@ -1244,6 +1625,8 @@ static int setup_begin_instance(const char *arg,char *out,size_t cap)
     ScePadData input;
     if (!gc_service_inject_read_source_checked(&selected,&input,NULL,0,NULL,NULL)) {error="source_binding_mismatch"; goto refused;}
     if (gc_config_instance_check_held(feat_config,GC_INSTANCE_REQUIRE_LIVE,why,sizeof why)) {error=why; goto refused;}
+    autocompat_close();
+    setup_portable_learning = 0;
     if (feat_setup.active && draft_instance && draft_epoch == gc_service_features_instance_revocation_epoch() &&
         feat_setup_source.binding.connection_generation == selected.binding.connection_generation &&
         !strcmp(draft_controller_id,controller_id) && !strcmp(draft_profile_id,profile_id))
@@ -1278,7 +1661,7 @@ static int setup_arm(const char *arg, char *out, size_t cap)
         pthread_mutex_unlock(&feat_mu);
         return fail("setup_source_changed", "Begin setup again for the current connection", out, cap);
     }
-    failed_arm = gc_setup_arm(&feat_setup, target, guided, feat_pad_ms);
+    failed_arm = auto_lab.open ? -1 : gc_setup_arm(&feat_setup, target, guided, feat_pad_ms);
     draft_consumer_release();
     pthread_mutex_unlock(&feat_mu);
     if (failed_arm)
@@ -1320,7 +1703,7 @@ static int setup_save(char *out, size_t cap)
         pthread_mutex_unlock(&feat_mu);
         return fail("setup_source_changed", "The captured connection is no longer available", out, cap);
     }
-    if (feat_setup.target >= 0) {
+    if (feat_setup.target >= 0 || auto_lab.open) {
         pthread_mutex_unlock(&feat_mu);
         return fail("setup_capture_open", "Finish, skip or cancel the current control before saving", out, cap);
     }
@@ -1763,6 +2146,7 @@ int gc_service_features_command(const char *cmd, const char *arg, char *out, siz
     if (!strcmp(cmd, "DEVICES")) return *arg ? fail("unexpected_argument", NULL, out, cap) : devices(out, cap);
     if (!strcmp(cmd, "SETUP_STATUS")) return setup_status(out, cap, 0);
     if (!strcmp(cmd, "SETUP_INPUT")) return setup_status(out, cap, 1);
+    if (!strncmp(cmd, "SETUP_AUTO_", 11)) return autocompat_command(cmd, arg, out, cap);
     if (!strcmp(cmd, "SETUP_TRACE_START") || !strcmp(cmd, "SETUP_TRACE_STOP")) {
         if (*arg) return fail("unexpected_argument", NULL, out, cap);
         pthread_mutex_lock(&feat_mu);

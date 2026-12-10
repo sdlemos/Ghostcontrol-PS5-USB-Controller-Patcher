@@ -279,6 +279,9 @@ std::string command_result(const std::string &name, const std::string &argument,
         return "Controller change requested. Check the Controllers page.";
     else if (name == "CALIBRATION_SAVE") return "Stick calibration saved";
     else if (name.rfind("CALIBRATION_", 0) == 0) return {};
+    else if (name == "SETUP_AUTO_SAVE") return "Perfil salvo no console.";
+    else if (name == "SETUP_AUTO_EXPORT") return "Perfil exportado em /data/ghostcontrol/autocompat/contribution.profile.";
+    else if (name.rfind("SETUP_AUTO_", 0) == 0) return {};
     else if (!json_field_is_true(response, "applied") &&
              name != "UPDATE_CHECK" && name != "UPDATE_DOWNLOAD" && name != "DEVICES" &&
              name != "UPDATE_INSTALL" && name != "UPDATE_ROLLBACK")
@@ -1007,7 +1010,8 @@ void ServiceSnapshot::run_command(const Command &command, std::string &reply)
         return;
     }
     push_toast(command_result(command.name, command.argument, reached, response));
-    if (acknowledged && command.name.starts_with("CALIBRATION_")) fetch_endpoint("SETUP_STATUS", reply);
+    if (acknowledged && (command.name.starts_with("CALIBRATION_") || command.name.starts_with("SETUP_AUTO_")))
+        fetch_endpoint("SETUP_STATUS", reply);
 }
 
 void ServiceSnapshot::run_setup_begin(const Command &command, std::string &reply)

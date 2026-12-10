@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 #include "gc_bt.h"
+#include "gc_autocompat.h"
 #include "gc_config.h"
 #include "gc_controller_instance.h"
 #include "gc_types.h"
@@ -59,6 +60,11 @@ int gc_service_inject_source_digital_span(int slot, const char *path, unsigned *
  * changes with each decoded report. Clears all outputs on a mismatch. */
 int gc_service_inject_read_source_checked(const GcServiceSource *expected,
     ScePadData *out, uint8_t *raw, size_t raw_capacity, size_t *raw_length, uint64_t *sequence);
+/* Returns a coherent, interrupt-report-only sample for generic USB HID. */
+int gc_service_inject_autocompat_read(const GcServiceSource *expected, GcAutoKey *key,
+    GcHidLayout *layout, uint8_t raw[GC_SERVICE_REPORT_MAX], uint64_t *sequence);
+int gc_service_inject_autocompat_trial(const GcServiceSource *expected, const GcAutoProfile *profile);
+int gc_service_inject_autocompat_active(const GcServiceSource *expected);
 /* Acquire only inside a config writer transaction (or with no config in use).
  * Returns 0 with the source-transition fence held for this exact connection;
  * failure holds nothing. Release exactly once after commit/readback/rollback.

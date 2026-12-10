@@ -4,6 +4,9 @@
 #define GC_GH5_USB_DIAGNOSTIC 0
 #endif
 #include "log.h"
+#if GC_AUTOCOMPAT_USB
+#include <openssl/evp.h>
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <fcntl.h>
@@ -111,7 +114,15 @@ static int read_hid_layout(int fd, const char *path, uint16_t vid, uint16_t pid,
         return -1;
     }
     const int parsed = gc_hid_parse_descriptor(report, (size_t)actlen, layout);
-    if (parsed == 0) gc_hid_set_device(layout, vid, pid);
+    if (parsed == 0) {
+        gc_hid_set_device(layout, vid, pid);
+#if GC_AUTOCOMPAT_USB
+        unsigned digest_size = 0;
+        if (!EVP_Digest(report, (size_t)actlen, layout->descriptor_sha256, &digest_size,
+                EVP_sha256(), NULL) || digest_size != sizeof layout->descriptor_sha256)
+            memset(layout->descriptor_sha256, 0, sizeof layout->descriptor_sha256);
+#endif
+    }
 #if GC_GH5_USB_DIAGNOSTIC
     if (vid == 0x12ba && pid == 0x0100) {
         static int gh5_descriptor_dumped;

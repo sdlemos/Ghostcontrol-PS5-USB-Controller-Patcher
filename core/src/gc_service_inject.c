@@ -132,6 +132,15 @@ static GcHidState source_hid_values[HOST_MAX_PADS];
 static int output_allowed[HOST_MAX_PADS];
 static int backend_added[HOST_MAX_PADS];
 static uint64_t sample_sequence[HOST_MAX_PADS];
+typedef struct {
+    GcAutoKey key;
+    uint8_t raw[GC_SERVICE_REPORT_MAX];
+    uint64_t sequence;
+    int trial, neutral_pending, submitted;
+    uint64_t neutral_sequence;
+    GcAutoProfile entry;
+} GcAutoSource;
+static GcAutoSource auto_source[HOST_MAX_PADS];
 static GcHandoffRoute handoff_routes[HOST_MAX_PADS];
 static struct {
     GcHandoffEndpoint from, to;
@@ -297,6 +306,7 @@ static void clear_sample(int slot)
     output_allowed[slot] = 0;
     policy_generation[slot] = 0;
     candidate_selector[slot][0] = 0;
+    memset(&auto_source[slot], 0, sizeof auto_source[slot]);
 }
 
 static void raw_sample(int slot, const uint8_t *raw, size_t length)
@@ -544,7 +554,8 @@ static int usb_release_fd(UsbFeed *feed)
     return 0;
 }
 
-static void remember(int slot, const pad_state *st, uint16_t vid, uint16_t pid)
+static void remember_sample(int slot, const pad_state *st, uint16_t vid, uint16_t pid,
+                            const GcUsbDevice *usb, const uint8_t *raw, size_t size)
 {
     if (slot < 0 || slot >= HOST_MAX_PADS || !st) return;
     source_snapshot_lock();
@@ -553,7 +564,26 @@ static void remember(int slot, const pad_state *st, uint16_t vid, uint16_t pid)
     last_valid[slot] = binding_observed[slot] = 1;
     if (vid) slot_vid[slot] = vid;
     if (pid) slot_pid[slot] = pid;
+    if (usb && usb->kind == GC_USB_INTERFACE_HID &&
+        !strcmp(source_info[slot].protocol, "hid") &&
+        !usb->layout.ps2_twin_usb && !usb->layout.ps3_gh_guitar && !usb->layout.dualshock3_layout &&
+        usb->alternate_setting == 0 && usb->interface_number >= 0 && usb->interface_number <= 255 &&
+        size && size <= GC_SERVICE_REPORT_MAX &&
+        gc_autocompat_single_input(&usb->layout, usb->layout.numbered ? raw[0] : 0)) {
+        GcAutoSource *a = &auto_source[slot];
+        a->key = (GcAutoKey){.vid = vid, .pid = pid, .report_length = (uint16_t)size,
+            .interface_number = (uint8_t)usb->interface_number,
+            .report_id = usb->layout.numbered ? raw[0] : 0};
+        memcpy(a->key.descriptor, usb->layout.descriptor_sha256, sizeof a->key.descriptor);
+        memcpy(a->raw, raw, size);
+        a->sequence = sample_sequence[slot];
+    }
     source_snapshot_unlock();
+}
+
+static void remember(int slot, const pad_state *st, uint16_t vid, uint16_t pid)
+{
+    remember_sample(slot, st, vid, pid, NULL, NULL, 0);
 }
 
 /* Caller holds inject_mu. Reserve a source slot before calling any backend. */
@@ -623,6 +653,9 @@ static void retire_samples(int slot)
     memset(&queued[slot], 0, sizeof queued[slot]);
     last_valid[slot] = queued_valid[slot] = slot_live[slot] = 0;
     source_info[slot].input_available = source_info[slot].virtual_live = 0;
+    const int was_trial = auto_source[slot].trial || auto_source[slot].neutral_pending;
+    memset(&auto_source[slot], 0, sizeof auto_source[slot]);
+    auto_source[slot].neutral_pending = was_trial;
     memset(source_raw[slot], 0, sizeof source_raw[slot]); source_raw_length[slot] = 0;
     memset(&source_hid_values[slot], 0, sizeof source_hid_values[slot]);
     memset(&source_hid_layout[slot], 0, sizeof source_hid_layout[slot]);
@@ -1081,6 +1114,8 @@ static const char *handoff_pair_error(GcHandoffEndpoint from, GcHandoffEndpoint 
     if (current.generation != from.generation || candidate.generation != to.generation)
         return "handoff_source_changed";
     if (!current.ready || !candidate.ready) return "handoff_input_unavailable";
+    if (auto_source[from.slot].trial || auto_source[to.slot].trial)
+        return "finish_compatibility_trial_before_handoff";
     int anchor = virtual_slot_for_source(from.slot);
     if (anchor < 0 || !slot_live[from.slot]) return "handoff_active_output_unavailable";
     int target_anchor = handoff_for_source(to.slot);
@@ -1224,7 +1259,10 @@ static void push_sources(void)
         int active = inject_ready && output_allowed[slot] &&
                  (bt_owned[slot] || usb_owned[slot]) && !want_remove[slot];
         int valid = last_valid[slot];
-        const int neutral_requested = handoff_neutral || output_paused;
+        GcAutoSource *auto_pad = &auto_source[slot];
+        const int auto_neutral = auto_pad->neutral_pending ||
+            (auto_pad->neutral_sequence && sample_sequence[slot] <= auto_pad->neutral_sequence);
+        const int neutral_requested = handoff_neutral || output_paused || auto_neutral;
         state = last_state[slot];
         epoch = slot_epoch[slot];
         GcConfigStore *config = inject_config;
@@ -1234,12 +1272,28 @@ static void push_sources(void)
         uint64_t generation = resolved.generation;
         if (result || (config && generation != policy_generation[slot]) ||
             (resolved.kind != GC_RESOLVE_NONE && resolved.kind != GC_RESOLVE_MODEL && resolved.kind != GC_RESOLVE_INSTANCE)) active = 0;
+        int auto_mapped = 0;
+        if (auto_pad->trial) auto_pad->submitted = 0;
         if (active && valid && !neutral_requested) {
             uint8_t sticks[4] = {state.lx, state.ly, state.rx, state.ry};
             gc_stick_calibration_apply_saved(&source_info[slot].binding, sticks);
             state.lx = sticks[0]; state.ly = sticks[1];
             state.rx = sticks[2]; state.ry = sticks[3];
-            if (resolved.has_profile) remap_state(slot, &resolved.profile, &state);
+            /* An explicit profile or rule always supersedes a temporary trial. */
+            if (auto_pad->trial && !resolved.has_rule &&
+                (!resolved.has_profile || !strcmp(resolved.profile.id, "default"))) {
+                ScePadData mapped;
+                pad_state_reset(&state);
+                if (auto_pad->sequence == sample_sequence[slot] &&
+                    gc_autocompat_map(&auto_pad->entry, &auto_pad->key, &source_hid_layout[slot],
+                        auto_pad->raw, auto_pad->key.report_length, &mapped)) {
+                    auto_mapped = 1;
+                    state.buttons = mapped.buttons;
+                    state.lx = mapped.leftStick.x; state.ly = mapped.leftStick.y;
+                    state.rx = mapped.rightStick.x; state.ry = mapped.rightStick.y;
+                    state.l2 = mapped.analogButtons.l2; state.r2 = mapped.analogButtons.r2;
+                }
+            } else if (resolved.has_profile) remap_state(slot, &resolved.profile, &state);
         }
         source_snapshot_unlock();
         int live = active && vpad_live(anchor);
@@ -1250,7 +1304,9 @@ static void push_sources(void)
                                neutral_requested ? DISPATCH_NEUTRAL : DISPATCH_INPUT)) {
                 source_snapshot_lock();
                 int routed_here = virtual_slot_for_source(slot) == anchor && !retirement_pending[anchor];
-                const int neutral_now = handoff_neutral || output_paused;
+                const int neutral_now = handoff_neutral || output_paused ||
+                    auto_pad->neutral_pending ||
+                    (auto_pad->neutral_sequence && sample_sequence[slot] <= auto_pad->neutral_sequence);
                 source_snapshot_unlock();
                 if (neutral_now) pad_state_reset(&state);
                 /* If pause lifted, wait for a pass authorized to send real input. */
@@ -1258,6 +1314,15 @@ static void push_sources(void)
                     vpad_update(anchor, &state);
                 if (submitted && handoff_neutral && handoff_owns_anchor(anchor))
                     gc_handoff_neutral_sent(&handoff_routes[anchor]);
+                if (submitted && (neutral_now || auto_mapped)) {
+                    source_snapshot_lock();
+                    if (auto_mapped && !neutral_now) auto_pad->submitted = 1;
+                    if (neutral_now && auto_pad->neutral_pending) {
+                        auto_pad->neutral_pending = 0;
+                        auto_pad->neutral_sequence = sample_sequence[slot];
+                    }
+                    source_snapshot_unlock();
+                }
                 end_dispatch(config);
                 live = routed_here && vpad_live(anchor);
                 if (config && gc_config_generation(config) != generation) live = 0;
@@ -2367,7 +2432,9 @@ static void usb_tick(void)
         (void)gh5_diagnostic_input;
         if (!gc_usb_progress_decode(&feed->progress, decoded_ok)) continue;
 #endif
-        remember(feed->slot, &state, devices[i].vid, devices[i].pid);
+        remember_sample(feed->slot, &state, devices[i].vid, devices[i].pid,
+                        !feed->nintendo && !feed->ds3 && !feed->gip ? &devices[i] : NULL,
+                        feed->report, feed->lenp);
     }
 }
 
@@ -2805,6 +2872,72 @@ int gc_service_inject_read_source_checked(const GcServiceSource *expected,
     }
     source_snapshot_unlock();
     return slot >= 0;
+}
+
+static int autocompat_slot(const GcServiceSource *expected)
+{
+    const int slot = checked_source_slot(expected);
+    const uint8_t absent[32] = {0};
+    if (slot < 0 || !usb_owned[slot] || !last_valid[slot] ||
+        !auto_source[slot].sequence || auto_source[slot].sequence != sample_sequence[slot] ||
+        !memcmp(auto_source[slot].key.descriptor, absent, sizeof absent))
+        return -1;
+    return slot;
+}
+
+int gc_service_inject_autocompat_read(const GcServiceSource *expected, GcAutoKey *key,
+    GcHidLayout *layout, uint8_t raw[GC_SERVICE_REPORT_MAX], uint64_t *sequence)
+{
+    source_snapshot_lock();
+    const int slot = autocompat_slot(expected);
+    if (slot >= 0) {
+        const GcAutoSource *a = &auto_source[slot];
+        *key = a->key;
+        *layout = source_hid_layout[slot];
+        memcpy(raw, a->raw, a->key.report_length);
+        *sequence = a->sequence;
+    }
+    source_snapshot_unlock();
+    return slot >= 0;
+}
+
+int gc_service_inject_autocompat_trial(const GcServiceSource *expected, const GcAutoProfile *profile)
+{
+    if (!source_dispatch_lock()) return -1;
+    source_snapshot_lock();
+    /* Clearing a trial still works when the latest report format changed. */
+    int slot = profile ? autocompat_slot(expected) : checked_source_slot(expected);
+    if (slot >= 0 && profile) {
+        GcControllerResolution resolved = {0};
+        if (!slot_live[slot] || handoff_for_source(slot) >= 0 ||
+            !gc_autocompat_same(&auto_source[slot].key, &profile->key) ||
+            !gc_autocompat_matches_layout(profile, &source_hid_layout[slot]) ||
+            !inject_config || gc_config_resolve_controller(inject_config, &expected->binding, &resolved) ||
+            resolved.has_rule || (resolved.has_profile && strcmp(resolved.profile.id, "default")))
+            slot = -1;
+    }
+    if (slot >= 0) {
+        GcAutoSource *a = &auto_source[slot];
+        if (profile || a->trial) {
+            if (profile) a->entry = *profile;
+            a->trial = profile != NULL;
+            a->submitted = 0;
+            a->neutral_pending = 1;
+        }
+    }
+    source_snapshot_unlock();
+    source_dispatch_unlock();
+    return slot >= 0 ? 0 : -1;
+}
+
+int gc_service_inject_autocompat_active(const GcServiceSource *expected)
+{
+    source_snapshot_lock();
+    const int slot = checked_source_slot(expected);
+    int active = slot >= 0 && auto_source[slot].trial ?
+        1 + (auto_source[slot].submitted && slot_live[slot] && !output_paused) : 0;
+    source_snapshot_unlock();
+    return active;
 }
 
 int gc_service_inject_source_acquire(const GcServiceSource *expected)

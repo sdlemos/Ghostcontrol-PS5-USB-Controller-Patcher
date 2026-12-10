@@ -115,7 +115,7 @@ TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
 {
     TaskPage page;
     page.scene = TaskScene::setup;
-    page.eyebrow = "Controller setup";
+    page.eyebrow = "Compatibility Lab";
     page.title = "Set up your controller";
     page.lead = "Choose a controller for guided mapping or stick calibration.";
     /* The four steps are the wizard's real states. Their labels are filled from
@@ -148,6 +148,63 @@ TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
         return page;
     }
     const bool active = json_raw_value(view.setup_json, "active") == "true";
+    const auto lab = json_raw_value(view.setup_json, "autocompat");
+    const bool lab_eligible = json_raw_value(lab, "eligible") == "true";
+    if (active && json_raw_value(lab, "open") == "true") {
+        const bool current = json_raw_value(lab, "current") == "true";
+        const bool all_tested = json_raw_value(lab, "all_tested") == "true";
+        const bool game_confirmed = json_raw_value(lab, "confirmed") == "true";
+        const auto trial = json_raw_value(lab, "trial");
+        const auto target = text(lab, "target");
+        page.eyebrow = "AutoCompat";
+        page.title = "Teste de mapeamento";
+        page.lead = "Use outro controle para navegar. Teste aqui os comandos do controle selecionado.";
+        page.steps = {"Verificar comandos", "Testar no PS5", "Salvar ou exportar"};
+        const auto buttons = text(lab, "buttons_text");
+        page.facts.push_back({"Botões na prévia", buttons.empty() ? "Nenhum" : buttons});
+        page.facts.push_back({"Analógicos", text(lab, "axes_text")});
+        if (!current) {
+            page.status = "A entrada do controle mudou";
+            page.detail = text(lab, "message");
+            page.tone = TaskTone::warning;
+        } else if (!target.empty()) {
+            const bool axis = target.rfind("AXIS_", 0) == 0;
+            const auto label = target == "CROSS" ? "X" : target;
+            const bool pressed = json_raw_value(lab, "pressed") == "true";
+            page.status = axis ? "Mova " + label : (pressed ? "Detectado: " : "Pressione ") + label;
+            page.detail = axis ? "Comece em repouso, percorra os extremos e solte."
+                               : pressed ? "Solte o botão para concluir." : "Solte todos os botões antes de pressionar.";
+            page.tone = TaskTone::busy;
+            task_button(page, catalog, "Fechar teste", "Fechar teste");
+            return page;
+        } else if (!all_tested) {
+            page.status = "Confirme os comandos do perfil";
+            page.detail = "Cada teste verifica uma ação nova. Confira o botão e a soltura na prévia.";
+            task_button(page, catalog, "Testar próximo", "Testar próximo");
+        } else if (trial == "0") {
+            page.step = 1;
+            page.status = "Testes da prévia concluídos";
+            page.detail = "Ative o perfil para esta conexão. Abra um jogo e confira os comandos.";
+            task_button(page, catalog, "Testar no PS5", "Testar no PS5");
+        } else if (!game_confirmed) {
+            page.step = 1;
+            page.status = trial == "2" ? "Entrada virtual aceita" : "Aguardando entrada virtual";
+            page.detail = trial == "2" ? "Confirme depois de verificar todos os comandos em jogo."
+                                       : "Solte e pressione um botão. Consulte Diagnóstico se esse estado persistir.";
+            if (trial == "2") task_button(page, catalog, "Funcionou no jogo", "Funcionou no jogo");
+            task_button(page, catalog, "Desativar perfil de teste", "Reverter");
+        } else {
+            page.step = 2;
+            page.status = "Teste no jogo confirmado";
+            page.detail = text(lab, "brand") + " / " + text(lab, "model") + " / " + text(lab, "revision") +
+                ". Confira a revisão comercial antes de exportar para o GitHub. A exportação gera um arquivo local.";
+            task_button(page, catalog, "Identificar modelo", "Marca, modelo, revisão");
+            task_button(page, catalog, "Salvar neste PS5", "Salvar neste PS5");
+            task_button(page, catalog, "Exportar para revisão", "Exportar para revisão");
+        }
+        task_button(page, catalog, "Fechar teste", "Fechar teste");
+        return page;
+    }
     const auto calibration = json_raw_value(view.setup_json, "calibration");
     const auto calibration_stage = text(calibration, "stage");
     const bool can_calibrate = json_raw_value(calibration, "available") == "true";
@@ -324,9 +381,23 @@ TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
         } else if (page.detail.empty()) {
             page.detail = "Start guided learns each control in turn. Tools also has Learn one button and Learn one stick.";
         }
-        if (preview) task_button(page, catalog, "Save", "Save mappings");
-        task_button(page, catalog, "Start", "Start guided");
-        if (!preview) task_button(page, catalog, "Save", "Save mappings");
+        if (lab_eligible) {
+            const bool offer = json_raw_value(lab, "candidate_available") == "true";
+            if (offer) {
+                page.status = "Perfil de teste encontrado";
+                page.detail = "O formato coincide com o controle conectado. Você pode testar o perfil antes de ativá-lo.";
+                task_button(page, catalog, "Importar perfil de teste", "Testar perfil disponível");
+            } else if (preview) task_button(page, catalog, "Testar mapeamento", "Testar mapeamento");
+            else task_button(page, catalog, "Importar perfil de teste", "Importar perfil de teste");
+            if (json_raw_value(lab, "trial_loaded") == "true")
+                task_button(page, catalog, "Desativar perfil de teste", "Reverter");
+            else task_button(page, catalog, "Aprender perfil portátil", "Mapear controle");
+            if (!preview) task_button(page, catalog, "Abrir perfil salvo", "Abrir perfil salvo");
+            else task_button(page, catalog, "Save", "Save mappings");
+        } else {
+            task_button(page, catalog, "Start", "Start guided");
+            task_button(page, catalog, "Save", "Save mappings");
+        }
         if (can_calibrate) task_button(page, catalog, "Calibrate sticks", "Calibrate sticks");
         else if (!calibration.empty()) {
             const auto why = text(calibration, "message");
