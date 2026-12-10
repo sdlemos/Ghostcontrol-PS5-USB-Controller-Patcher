@@ -777,6 +777,7 @@ static void on_signaling(host_t *h, link_t *l, const unsigned char *d, int len)
                  * FRESH_LINK_TRIES per search, and the search is not
                  * stretched for it. */
                 if (result == 4 && ch->psm == PSM_SDP && l->pairing && ch->refused >= 3 &&
+                    l->pair_session == ((host_storage *)h)->pair_session &&
                     ((host_storage *)h)->fresh_left > 0 &&
                     memcmp(((host_storage *)h)->last_call, l->addr, 6) == 0) {
                     ((host_storage *)h)->fresh_left--;
@@ -2261,17 +2262,28 @@ void host_poll(host_t *h, int timeout_ms)
 int host_pair(host_t *h, int seconds)
 {
     if (h->dead || h->closing) return 0;
-    /* A new search starts from a clean slate: no wait inherited from the last
-     * one. The session's excluded addresses are kept -- they are identities
-     * of the console's own pads, not search state. */
     host_storage *bs = (host_storage *)h;
+    const long now = now_ms();
+    const long deadline = now + (long)seconds * 1000;
+    int active = now < h->pair_until;
+    for (int i = 0; i < HOST_MAX_PADS && !active; ++i) {
+        const link_t *l = &h->links[i];
+        active = l->used && !l->le && l->pairing && !l->ready &&
+            l->pair_session == bs->pair_session;
+    }
+    if (active) {
+        if (deadline > h->pair_until) h->pair_until = deadline;
+        log_line("pairing: extended active search");
+        return 1;
+    }
+    /* Start a new search while retaining the console's excluded controllers. */
     bs->defer_at = 0;
     bs->repage_at = 0;
     bs->fresh_left = FRESH_LINK_TRIES;
     if (++bs->pair_session == 0) ++bs->pair_session;
     bs->pair_attempts = bs->pair_status = bs->pair_ssp_error = 0;
     bs->pair_outcome = NULL;
-    h->pair_until = now_ms() + (long)seconds * 1000;
+    h->pair_until = deadline;
     log_line("pairing: searching for %d s", seconds);
     return 1;
 }
@@ -2324,7 +2336,8 @@ void host_diag_get(const host_t *h, host_diag *out)
     out->classic_ssp_error = bs->pair_ssp_error;
     for (int i = 0; i < HOST_MAX_PADS; ++i) {
         const link_t *l = &h->links[i];
-        if (!l->used || !l->pairing || l->le || l->ready) continue;
+        if (!l->used || !l->pairing || l->le || l->ready || l->pair_session != bs->pair_session)
+            continue;
         const char *stage = l->cancel_requested || l->disconnecting ? "ending" :
             !l->connected ? "connecting" : !l->auth_ok ? "authenticating" :
             !l->enc_on ? "encrypting" : !l->prof ? "identifying" : "opening_hid";

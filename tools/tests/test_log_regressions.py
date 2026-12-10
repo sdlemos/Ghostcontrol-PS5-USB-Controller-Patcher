@@ -295,7 +295,15 @@ int main(void) {
     host_diag_get(&state.host, &diagnostics);
     assert(!strcmp(diagnostics.classic_pair_outcome, "authentication_failed"));
     assert(diagnostics.classic_pair_status == 0x22);
+    const unsigned previous_search = state.pair_session;
     assert(host_pair(&state.host, 60));
+    assert(state.pair_session == previous_search);
+    host_diag_get(&state.host, &diagnostics);
+    assert(diagnostics.classic_pair_status == 0x22);
+    memset(pending, 0, sizeof *pending);
+    clock_ms = state.host.pair_until + 1;
+    assert(host_pair(&state.host, 60));
+    assert(state.pair_session != previous_search);
     *pending = (link_t){.used=1, .pairing=1, .connected=1,
         .pair_session=state.pair_session - 1};
     classic_pair_result(&state.host, pending, "authentication_failed", 0x05);

@@ -2,7 +2,7 @@
 
 ## 2.4.0-beta.4 · Teste comunitário
 
-- Bluetooth e Compatibility Lab preservam a última etapa encerrada do pareamento Classic e o código retornado pelo rádio. O log distingue a resposta local de capacidades SSP do evento recebido do controle.
+- Bluetooth e Compatibility Lab preservam a última etapa encerrada do pareamento Classic e o código retornado pelo rádio. O log distingue a resposta local de capacidades SSP do evento recebido do controle. Premir Parear durante uma tentativa preserva o diagnóstico e estende a busca.
 - O relatório de suporte inclui o resultado da tentativa, o total da busca e a última falha SSP. O arquivo segue sem endereços Bluetooth, chaves ou entradas brutas.
 - O formulário de compatibilidade recebe relatos de testes físicos e de novos perfis. A ferramenta de revisão usa o mesmo parser AutoCompat da Toolbox e mostra a impressão digital do relatório.
 - A CI verifica também os textos, as fontes da interface e o fluxo de configuração.
