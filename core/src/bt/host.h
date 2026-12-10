@@ -43,6 +43,9 @@ typedef struct {
     void (*on_state_qualified)(void *ud, int slot, const host_origin *origin, const pad_state *state);
     void (*on_disconnect_qualified)(void *ud, int slot, const host_origin *origin);
     void (*on_report_qualified)(void *ud, int slot, const host_origin *origin, const uint8_t *report, int length);
+    /* Optional paired delivery of a successfully decoded report and its state. */
+    void (*on_frame_qualified)(void *ud, int slot, const host_origin *origin,
+                               const pad_state *state, const uint8_t *report, int length);
 } host_events;
 
 /* Prepares the controller and loads the paired pads from db_path. Returns

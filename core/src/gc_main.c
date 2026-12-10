@@ -4852,7 +4852,7 @@ int main(void) {
 
     (void)gc_ensure_real_directory_tree(GC_DATA_ROOT "/bt/maps", 0755);
     {
-        GcBtOps bt_ops = { NULL, bt_ready, bt_report, bt_state, bt_lost };
+        GcBtOps bt_ops = { .ready = bt_ready, .report = bt_report, .state = bt_state, .lost = bt_lost };
         g_bt = gc_bt_start(&bt_ops, GC_DATA_ROOT "/bt/controllers.db");
     }
     if (!g_bt)

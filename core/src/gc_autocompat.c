@@ -81,7 +81,10 @@ static int read_key(char **cursor, GcAutoProfile *entry)
         values[i] = take_field(cursor, names[i]);
         if (!values[i]) return -1;
     }
-    if (strcmp(values[0], "1") || strcmp(values[1], "usb")) return -1;
+    if (strcmp(values[0], "1")) return -1;
+    if (!strcmp(values[1], "usb")) entry->key.transport = GC_AUTO_USB;
+    else if (!strcmp(values[1], "bt-classic")) entry->key.transport = GC_AUTO_BT_CLASSIC;
+    else return -1;
     uint8_t vid[2], pid[2];
     if (hex_field(values[2], vid, sizeof vid) || hex_field(values[3], pid, sizeof pid) ||
         hex_field(values[5], entry->key.descriptor, sizeof entry->key.descriptor))
@@ -89,7 +92,8 @@ static int read_key(char **cursor, GcAutoProfile *entry)
     const int iface = unsigned_field(values[4], 0, 255);
     const int id = unsigned_field(values[6], 0, 255);
     const int length = unsigned_field(values[7], id > 0 ? 2 : 1, 256);
-    if (iface < 0 || id < 0 || length < 0 ||
+    if (iface < 0 || (entry->key.transport == GC_AUTO_BT_CLASSIC && iface != 0) ||
+        id < 0 || length < 0 ||
         label(entry->brand, values[8]) || label(entry->model, values[9]) ||
         label(entry->revision, values[10])) return -1;
     entry->key.vid = (uint16_t)((vid[0] << 8) | vid[1]);
@@ -193,13 +197,17 @@ int gc_autocompat_serialize(const GcAutoProfile *entry, char *text, size_t size)
         label(brand, entry->brand) || label(model, entry->model) || label(revision, entry->revision))
         return -1;
     const GcAutoKey *key = &entry->key;
+    const char *transport;
+    if (key->transport == GC_AUTO_USB) transport = "usb";
+    else if (key->transport == GC_AUTO_BT_CLASSIC) transport = "bt-classic";
+    else return -1;
     char hash[65];
     for (size_t i = 0; i < sizeof key->descriptor; ++i)
         snprintf(hash + i * 2, 3, "%02x", key->descriptor[i]);
     int used = snprintf(text, size,
-        "schema=1\ntransport=usb\nvid=%04x\npid=%04x\ninterface=%u\ndescriptor=%s\n"
+        "schema=1\ntransport=%s\nvid=%04x\npid=%04x\ninterface=%u\ndescriptor=%s\n"
         "report_id=%u\nreport_length=%u\nbrand=%.*s\nmodel=%.*s\nrevision=%.*s\n",
-        key->vid, key->pid, key->interface_number, hash, key->report_id, key->report_length,
+        transport, key->vid, key->pid, key->interface_number, hash, key->report_id, key->report_length,
         GC_AUTOCOMPAT_LABEL_MAX, brand, GC_AUTOCOMPAT_LABEL_MAX, model,
         GC_AUTOCOMPAT_LABEL_MAX, revision);
     if (used < 0 || (size_t)used >= size) return -1;
@@ -224,7 +232,7 @@ int gc_autocompat_serialize(const GcAutoProfile *entry, char *text, size_t size)
 
 int gc_autocompat_same(const GcAutoKey *a, const GcAutoKey *b)
 {
-    return a->vid == b->vid && a->pid == b->pid &&
+    return a->transport == b->transport && a->vid == b->vid && a->pid == b->pid &&
         a->interface_number == b->interface_number && a->report_id == b->report_id &&
         a->report_length == b->report_length && !memcmp(a->descriptor, b->descriptor, 32);
 }

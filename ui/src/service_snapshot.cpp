@@ -636,7 +636,8 @@ bool ServiceSnapshot::parse_setup_sources(std::string_view json, std::vector<Set
             source.edits_existing = !entry.string_field("setup_profile_id").empty() &&
                 entry.string_field("setup_profile_id") != "default" &&
                 entry.string_field("setup_profile_id") == profile;
-            source.label = (name.empty() ? path : name) + " | " + transport + " | " + protocol + " | " + path +
+            source.label = (name.empty() ? "Controller" : name) + " | " +
+                (transport == "bluetooth" ? "Bluetooth" : "USB") + " | " + protocol + " | " + path +
                 (source.edits_existing ? " | edit saved profile" : " | physical input");
             parsed.push_back(std::move(source));
         }

@@ -24,6 +24,15 @@ int main(void)
     GcAutoProfile entry;
     assert(!gc_autocompat_parse(wire, sizeof wire - 1, &entry));
     assert(!strcmp(entry.model, "Gamepad"));
+    const char classic[] = "schema=1\ntransport=bt-classic\nvid=1234\npid=5678\ninterface=0\n"
+        "descriptor=" HASH "\nreport_id=0\nreport_length=1\n"
+        "brand=Example\nmodel=Gamepad\nrevision=V2\n" CROSS;
+    GcAutoProfile wireless;
+    assert(!gc_autocompat_parse(classic, sizeof classic - 1, &wireless));
+    assert(wireless.key.transport == GC_AUTO_BT_CLASSIC);
+    GcAutoKey same_hardware = wireless.key;
+    same_hardware.transport = GC_AUTO_USB;
+    assert(!gc_autocompat_same(&wireless.key, &same_hardware));
     assert(gc_autocompat_same(&entry.key, &entry.key));
     GcAutoKey other = entry.key;
     other.interface_number++;

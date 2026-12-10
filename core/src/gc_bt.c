@@ -210,13 +210,14 @@ static void ev_report(void *ud, int slot, const host_origin *origin, const uint8
         bt->ops.report(bt->ops.ud, slot, &captured, rep, len);
 }
 
-static void ev_state(void *ud, int slot, const host_origin *origin, const pad_state *st)
+static void ev_frame(void *ud, int slot, const host_origin *origin, const pad_state *st,
+                     const uint8_t *report, int length)
 {
     GcBt *bt = ud;
     if (slot < 0 || slot >= GC_BT_MAX_PADS) return;
     reconcile_controller(bt, slot);
     GcBtOrigin captured = copy_origin(origin);
-    if (!is_admitted(bt, slot, &captured) || !bt->ops.state) return;
+    if (!is_admitted(bt, slot, &captured)) return;
     GcBtPad p;
     memset(&p, 0, sizeof p);
     p.buttons = st->buttons;
@@ -231,7 +232,13 @@ static void ev_state(void *ud, int slot, const host_origin *origin, const pad_st
         p.touch[i].x = st->touch[i].x;
         p.touch[i].y = st->touch[i].y;
     }
-    bt->ops.state(bt->ops.ud, slot, &captured, &p);
+    if (report && bt->ops.frame) bt->ops.frame(bt->ops.ud, slot, &captured, &p, report, length);
+    else if (bt->ops.state) bt->ops.state(bt->ops.ud, slot, &captured, &p);
+}
+
+static void ev_state(void *ud, int slot, const host_origin *origin, const pad_state *st)
+{
+    ev_frame(ud, slot, origin, st, NULL, 0);
 }
 
 static void ev_disconnect(void *ud, int slot, const host_origin *origin)
@@ -317,6 +324,7 @@ static host_events bt_events(GcBt *bt)
     ev.on_state_qualified = ev_state;
     ev.on_disconnect_qualified = ev_disconnect;
     ev.on_report_qualified = ev_report;
+    if (bt->ops.frame) ev.on_frame_qualified = ev_frame;
     return ev;
 }
 

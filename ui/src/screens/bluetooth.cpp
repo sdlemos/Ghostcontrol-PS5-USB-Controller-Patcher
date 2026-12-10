@@ -9,7 +9,7 @@ namespace ghostcontrol
 
 Section build_screen_bluetooth()
 {
-    return {"Bluetooth", "Hold Create and PS until the light bar blinks. Stay near the console.",
+    return {"Bluetooth", "Pareie com SYNC no Joy-Con ou SHARE + PS no DualShock 4.",
             {
                 {.label="Pair", .value="", .note="",
                  .state=RowState::action, .command="BLUETOOTH_PAIR"},

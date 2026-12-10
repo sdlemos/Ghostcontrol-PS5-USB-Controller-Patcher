@@ -995,7 +995,8 @@ static void sdp_finish(host_t *h, link_t *l, int ok)
         if (ok && sdp_find_descriptor(l->sdp_buf, l->sdp_len, &desc, &dlen) &&
             generic_setup(l->pctx.bytes, desc, dlen, l->vid, l->pid, h->map_dir)) {
             l->prof = &generic_profile;
-            l->desc_len = dlen > (int)sizeof l->desc ? (int)sizeof l->desc : dlen;
+            /* A truncated HID descriptor is not a portable model identity. */
+            l->desc_len = dlen <= (int)sizeof l->desc ? dlen : 0;
             if (l->desc_len > 0) memcpy(l->desc, desc, (size_t)l->desc_len);
         } else {
             link_disconnect(h, l, "no usable HID descriptor");
@@ -1096,6 +1097,10 @@ void link_input(host_t *h, link_t *l, const unsigned char *rep, int len)
     if (r == PARSE_FULL) l->full = 1;
     host_origin origin = captured_origin(h, l);
     if (((host_storage *)h)->qualified) {
+        if (r != PARSE_NONE && l->ready && h->ev.on_frame_qualified) {
+            h->ev.on_frame_qualified(h->ev.ud, slot_of(h, l), &origin, &l->st, rep, len);
+            return;
+        }
         if (r != PARSE_NONE && l->ready)
             h->ev.on_state_qualified(h->ev.ud, slot_of(h, l), &origin, &l->st);
         if (!h->dead && !h->closing && l->connected && !l->disconnecting && l->ready)
@@ -1459,7 +1464,8 @@ static void on_found(host_t *h, const unsigned char *rec, const unsigned char *e
     }
     if (((host_storage *)h)->defer_at && memcmp(((host_storage *)h)->defer_rec, rec, 6) == 0)
         ((host_storage *)h)->defer_at = 0;
-    log_line("found gamepad %s (class %06x)", addr_str(rec), (unsigned)cod);
+    log_line("found gamepad %s (class %06x, EIR model %04x:%04x)",
+             addr_str(rec), (unsigned)cod, vid, pid);
     pair_with(h, rec);
     {
         link_t *nl = link_by_addr(h, rec);
@@ -1560,7 +1566,14 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         }
         p[6] = 0x00;                    /* become central, as a host does */
         l->remote_pending = 2;
-        send_cmd(h, OP_ACCEPT_CONNECTION, p, 7);
+        const db_rec *saved = db_find(h, ev + 2);
+        l->fast_security = saved && saved->vid == 0x054c &&
+            (saved->pid == 0x05c4 || saved->pid == 0x09cc);
+        if (!send_cmd(h, OP_ACCEPT_CONNECTION, p, 7)) {
+            if (!h->dead) link_free(h, l);
+            log_line("pad %s: reconnect request could not be sent", addr_str(ev + 2));
+            break;
+        }
         log_line("pad %s: reconnecting", addr_str(ev + 2));
         break;
 
@@ -1605,6 +1618,10 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
             db_rec *bond = db_find(h, link_identity(l));
             if (bond) bond->reconnect_after = now_ms() + T_USER_RECONNECT;
         }
+        if (!l->le && !l->ready)
+            log_line("pad %s: setup stopped at %s (reason %#04x)", addr_str(l->addr),
+                !l->auth_ok ? "authentication" : !l->enc_on ? "encryption" :
+                !l->prof ? "service discovery" : "HID channels", ev[5]);
         log_line("pad %s: disconnected (reason %#04x)", addr_str(l->addr), ev[5]);
         link_free(h, l);
         break;
@@ -1614,6 +1631,8 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         if (ev[2] == 0) {
             l->auth_ok = 1;
             l->t_auth_ok = now_ms();
+            l->security_retry_at = 0;
+            log_line("pad %s: authentication complete", addr_str(l->addr));
             break;
         }
         log_line("pad %s: authentication failed (status %#04x)", addr_str(l->addr), ev[2]);
@@ -1630,8 +1649,14 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         }
         /* A disabled or failed encryption transition cannot retain peer proof. */
         l->enc_on = ev[2] == 0 && ev[5] != 0;
-        if (l->enc_on)
+        if (l->enc_on) {
             l->auth_ok = 1;             /* encryption implies it */
+        } else if (!l->ready && !l->disconnecting) {
+            l->enc_sent = 0;
+            l->security_retry_at = now_ms() + T_SECURITY_RETRY;
+            log_line("pad %s: encryption not established (status %#04x), waiting to retry",
+                     addr_str(l->addr), ev[2]);
+        }
         break;
 
     case 0x30:  /* Encryption Key Refresh Complete: status, handle */
@@ -1718,15 +1743,19 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
                     link_free(h, l);
                 }
             }
-        } else if (le16(ev + 4) == OP_AUTH_REQUESTED) {
-            /* Usually a collision with the pad's own authentication:
-             * wait and see, and ask again if nothing comes of it. */
+        } else if (le16(ev + 4) == OP_AUTH_REQUESTED || le16(ev + 4) == OP_SET_ENCRYPTION) {
+            /* Command Status contains no handle. Limit recovery to Classic
+             * links awaiting this stage and leave their setup deadline intact. */
+            const int auth = le16(ev + 4) == OP_AUTH_REQUESTED;
             for (i = 0; i < HOST_MAX_PADS; i++) {
                 l = &h->links[i];
-                if (l->used && l->auth_sent && !l->auth_ok) {
-                    l->auth_sent = 0;
-                    l->t_conn = now_ms();
-                }
+                if (!l->used || !l->connected || l->le || l->disconnecting) continue;
+                int *sent = auth ? &l->auth_sent : &l->enc_sent;
+                if (!*sent || (auth ? l->auth_ok : l->enc_on)) continue;
+                *sent = 0;
+                l->security_retry_at = now_ms() + T_SECURITY_RETRY;
+                log_line("pad %s: %s request refused (status %#04x), waiting to retry",
+                         addr_str(l->addr), auth ? "authentication" : "encryption", ev[2]);
             }
         }
         break;
@@ -1809,9 +1838,33 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
 /* Advances one link from whatever has happened so far. Each step waits
  * first for the pad to take it, then takes it itself, so it works for pads
  * that drive their own reconnection and for those that wait to be asked. */
+static int classic_security_step(host_t *h, link_t *l, long now)
+{
+    if (l->auth_ok && l->enc_on) return 1;
+    if (now < l->security_retry_at) return 0;
+
+    const int auth = !l->auth_ok;
+    int *sent = auth ? &l->auth_sent : &l->enc_sent;
+    const long since = auth ? l->t_conn : l->t_auth_ok;
+    const long wait = l->pairing || l->fast_security ? 0 :
+        (auth ? T_SELF_AUTH : T_SELF_ENCRYPT);
+    if (*sent || now - since < wait) return 0;
+
+    unsigned char data[3];
+    put16(data, l->handle);
+    data[2] = 1;
+    if (send_cmd(h, auth ? OP_AUTH_REQUESTED : OP_SET_ENCRYPTION, data, auth ? 2 : 3)) {
+        *sent = 1;
+    } else if (!h->dead) {
+        l->security_retry_at = now + T_SECURITY_RETRY;
+        log_line("pad %s: could not send %s request; waiting to retry",
+                 addr_str(l->addr), auth ? "authentication" : "encryption");
+    }
+    return 0;
+}
+
 static void link_step(host_t *h, link_t *l, long now)
 {
-    unsigned char p[3];
 
     if (l->forgotten) {
         if (now >= l->forget_retry_at) {
@@ -1835,24 +1888,7 @@ static void link_step(host_t *h, link_t *l, long now)
         return;
     }
 
-    /* Authentication and encryption. */
-    if (!l->auth_ok) {
-        if (!l->auth_sent && now - l->t_conn >= (l->pairing ? 0 : T_SELF_AUTH)) {
-            put16(p, l->handle);
-            send_cmd(h, OP_AUTH_REQUESTED, p, 2);
-            l->auth_sent = 1;
-        }
-        return;
-    }
-    if (!l->enc_on) {
-        if (!l->enc_sent && now - l->t_auth_ok >= (l->pairing ? 0 : T_SELF_ENCRYPT)) {
-            put16(p, l->handle);
-            p[2] = 1;
-            send_cmd(h, OP_SET_ENCRYPTION, p, 3);
-            l->enc_sent = 1;
-        }
-        return;
-    }
+    if (!classic_security_step(h, l, now)) return;
     if (!l->t_secure) {
         l->t_secure = now;
         log_line("pad %s: link encrypted", addr_str(l->addr));

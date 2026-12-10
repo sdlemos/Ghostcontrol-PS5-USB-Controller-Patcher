@@ -30,6 +30,8 @@ find = extract_function(source, 'db_rec *db_find(')
 forget = extract_function(source, 'int db_forget(')
 store = source[source.index('static int db_make_parent('):source.index('static void db_load(')]
 start = extract_function(source, 'static void start_inquiry(')
+security = extract_function(source, 'static int classic_security_step(')
+frame_dispatch = extract_function(source, 'void link_input(')
 status = source.split('if (len >= 6 && le16(ev + 4) == OP_INQUIRY) {', 1)[1].split(
     '\n        /* A refused Inquiry Cancel', 1)[0]
 
@@ -48,14 +50,46 @@ const char *addr_str(const unsigned char *a) { (void)a; return "test-pad"; }
 static long clock_ms;
 long now_ms(void) { return clock_ms; }
 LAYOUT
-static int fake_send_ok = 1;
+static int fake_send_ok = 1, sends;
+static unsigned last_op;
 int send_cmd(host_t *h, unsigned op, const void *data, int size) {
-    (void)h; (void)op; (void)data; (void)size; return fake_send_ok;
+    (void)h; (void)data; (void)size; ++sends; last_op = op; return fake_send_ok;
 }
 FIND
 STORE
 FORGET
 START
+SECURITY
+int slot_of(host_t *h, const link_t *l) { return (int)(l - h->links); }
+static host_origin captured_origin(host_t *h, const link_t *l) {
+    (void)h; (void)l;
+    return (host_origin){ .occurrence = 5, .handle = 7 };
+}
+static int combined_frames, state_frames, raw_frames;
+static int parse_test_pad(void *context, const unsigned char *bytes, int length, pad_state *out) {
+    (void)context;
+    assert(length == 1);
+    if (bytes[0] == 0xff) return PARSE_NONE;
+    out->buttons = bytes[0];
+    return PARSE_FULL;
+}
+static void checked_state(void *context, int slot, const host_origin *origin, const pad_state *state) {
+    (void)context;
+    assert(slot == 0 && origin->occurrence == 5 && state->buttons == 3);
+    ++state_frames;
+}
+static void checked_raw(void *context, int slot, const host_origin *origin, const uint8_t *raw, int length) {
+    (void)context;
+    assert(slot == 0 && origin->occurrence == 5 && length == 1 && (raw[0] == 3 || raw[0] == 0xff));
+    ++raw_frames;
+}
+static void checked_frame(void *context, int slot, const host_origin *origin,
+                          const pad_state *state, const uint8_t *raw, int length) {
+    (void)context;
+    assert(slot == 0 && origin->occurrence == 5 && length == 1 && raw[0] == state->buttons);
+    ++combined_frames;
+}
+FRAME_DISPATCH
 static void inquiry_status(host_t *h, unsigned char code) {
     unsigned char ev[6] = {0}; ev[2] = code;
     ev[4] = (unsigned char)(OP_INQUIRY & 0xff);
@@ -123,6 +157,48 @@ int main(void) {
     inquiry_status(&state.host, 0);
     assert(state.inquiry_backoff == 0);
 
+    /* A failed HCI write produces no Command Status. Retry the same stage
+       after a bounded delay and keep the watchdog tied to the connection. */
+    link_t link = {.used=1, .connected=1, .pairing=1, .t_conn=42, .handle=7};
+    sends = 0; fake_send_ok = 0;
+    assert(!classic_security_step(&state.host, &link, 100));
+    assert(sends == 1 && last_op == OP_AUTH_REQUESTED && !link.auth_sent && link.t_conn == 42);
+    assert(!classic_security_step(&state.host, &link, 101));
+    assert(sends == 1);
+    fake_send_ok = 1;
+    assert(!classic_security_step(&state.host, &link, 600));
+    assert(sends == 2 && link.auth_sent);
+    link.auth_ok = 1; link.t_auth_ok = 900; fake_send_ok = 0;
+    assert(!classic_security_step(&state.host, &link, 900));
+    assert(sends == 3 && last_op == OP_SET_ENCRYPTION && !link.enc_sent);
+    fake_send_ok = 1;
+    assert(!classic_security_step(&state.host, &link, 1400));
+    assert(sends == 4 && link.enc_sent);
+    link.enc_on = 1;
+    assert(classic_security_step(&state.host, &link, 1401));
+
+    link_t saved_ds4 = {.used=1, .connected=1, .fast_security=1, .t_conn=2000, .handle=7};
+    assert(!classic_security_step(&state.host, &saved_ds4, 2000));
+    assert(saved_ds4.auth_sent && sends == 5 && last_op == OP_AUTH_REQUESTED);
+    link_t other = {.used=1, .connected=1, .t_conn=2000, .handle=8};
+    assert(!classic_security_step(&state.host, &other, 2000));
+    assert(!other.auth_sent && sends == 5);
+
+    const pad_profile fake_profile = {.parse = parse_test_pad};
+    state.qualified = 1;
+    state.host.links[0] = (link_t){.used=1, .connected=1, .ready=1, .prof=&fake_profile};
+    state.host.ev.on_state_qualified = checked_state;
+    state.host.ev.on_report_qualified = checked_raw;
+    state.host.ev.on_frame_qualified = checked_frame;
+    const uint8_t decoded[] = {3}, rejected[] = {0xff};
+    link_input(&state.host, &state.host.links[0], decoded, 1);
+    assert(combined_frames == 1 && state_frames == 0 && raw_frames == 0);
+    link_input(&state.host, &state.host.links[0], rejected, 1);
+    assert(combined_frames == 1 && state_frames == 0 && raw_frames == 1);
+    state.host.ev.on_frame_qualified = NULL;
+    link_input(&state.host, &state.host.links[0], decoded, 1);
+    assert(combined_frames == 1 && state_frames == 1 && raw_frames == 2);
+
     char file[300], folder[300];
     snprintf(file, sizeof file, "%s/service/bt/controllers.db", work);
     assert(unlink(file) == 0);
@@ -131,7 +207,7 @@ int main(void) {
     assert(rmdir(work) == 0);
     return 0;
 }
-'''.replace('LAYOUT', layout).replace('FIND', find).replace('STORE', store).replace('FORGET', forget).replace('START', start).replace('STATUS', status)
+'''.replace('LAYOUT', layout).replace('FIND', find).replace('STORE', store).replace('FORGET', forget).replace('START', start).replace('SECURITY', security).replace('FRAME_DISPATCH', frame_dispatch).replace('STATUS', status)
 
 with tempfile.TemporaryDirectory(prefix='ghostcontrol-tests-') as directory:
     work = Path(directory)
@@ -141,4 +217,4 @@ with tempfile.TemporaryDirectory(prefix='ghostcontrol-tests-') as directory:
         '-D_DEFAULT_SOURCE', '-std=c11', '-Wall', '-Wextra', '-Werror',
         '-I' + str(root / 'core/src/bt'), str(work / 'test.c'), '-o', str(work / 'test')], check=True)
     subprocess.run([str(work / 'test')], check=True)
-print('PASS: bond-store mkdir/write, db_forget success/failure rollback, inquiry reject/failed-send backoff and success reset')
+print('PASS: bond-store mkdir/write, db_forget success/failure rollback, Classic security retry, atomic input, inquiry reject and backoff')

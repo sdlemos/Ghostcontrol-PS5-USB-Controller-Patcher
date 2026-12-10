@@ -66,6 +66,7 @@
 
 /* ---- timing (ms) -------------------------------------------------------- */
 
+#define T_SECURITY_RETRY 500
 #define T_SELF_AUTH      800    /* a reconnecting pad may authenticate itself */
 #define T_SELF_ENCRYPT  1500    /* ... and start encryption itself */
 #define T_SELF_CHANNELS 1200    /* ... and open its own HID channels */
@@ -240,7 +241,8 @@ typedef struct {
     long t_create, t_conn;
 
     int auth_sent, auth_ok, enc_sent, enc_on;
-    long t_auth_ok, t_secure;
+    long t_auth_ok, t_secure, security_retry_at;
+    int fast_security;
 
     int ids_known;
     uint16_t vid, pid;

@@ -1,21 +1,20 @@
 # Compatibility Lab e perfis portáteis
 
-O assistente está na aba **Compatibility Lab**. O ensaio portátil cobre controles USB HID cujo descritor pode ser lido e cujo formato já funciona com o interpretador.
-Esta etapa usa um único ID de relatório de entrada por interface. Controles que precisam de inicialização proprietária, receptor especial ou um transporte ainda ausente precisam de trabalho no driver.
+O assistente está na aba **Compatibility Lab**. O ensaio portátil cobre USB HID e Bluetooth Classic HID genérico quando há VID/PID, descritor completo e um só formato de entrada. A aba também oferece edição convencional para controles conhecidos. Controles que precisam de inicialização proprietária, receptor especial ou um transporte ainda ausente precisam de trabalho no driver.
 
 ## Fluxo no console
 
-1. Conecte o controle e selecione-o no **Compatibility Lab**. Use outro controle para navegar durante o ensaio.
+1. Conecte por USB ou selecione **Parear Bluetooth** no **Compatibility Lab**. No Joy-Con, segure SYNC junto ao trilho até os LEDs piscarem. Quando chegar a primeira entrada, use **Escolher USB ou Bluetooth**. Use outro controle para navegar durante o ensaio.
 2. Selecione **Mapear controle**. Responda aos pedidos de botões e eixos. Pule o que o aparelho não possui.
 3. Selecione **Testar mapeamento** e depois **Testar próximo** até completar os itens. Um botão precisa aparecer no painel e voltar a soltar. Um analógico precisa chegar aos extremos e voltar ao neutro. A prévia usa relatórios novos da mesma conexão.
 4. Selecione **Testar no PS5**. A saída virtual existente precisa estar pronta, com usuário e slot válidos. Quando aparecer **Entrada virtual aceita**, verifique o comportamento em um jogo. Volte e selecione **Funcionou no jogo** quando tiver conferido o resultado.
 5. Informe a marca, o modelo e a revisão comercial separados por vírgula, por exemplo `Marca,Modelo,V2`. Use o dado comum ao modelo. O número de série individual não é necessário.
-6. **Salvar neste PS5** cria um arquivo para a impressão digital daquele controle. Na próxima conexão, selecione o controle e **Abrir perfil salvo** para testá-lo. **Reverter** desativa o mapa de ensaio na conexão atual.
+6. **Salvar neste PS5** cria um arquivo para a impressão digital daquele controle. Na próxima conexão, selecione o controle e **Usar perfil salvo** para testar diretamente a saída no PS5. **Reverter** desativa o mapa de ensaio na conexão atual.
 
 Quando um arquivo de teste for recebido de outra pessoa, coloque-o em
 `/data/ghostcontrol/autocompat/incoming.profile` e use **Importar perfil de teste**.
 Ao selecionar o controle, a Toolbox oferece o arquivo que já está na pasta se o formato coincidir.
-O teste só abre quando VID/PID, interface, hash do descritor, ID e comprimento do relatório coincidem. Um perfil e uma regra local já selecionados têm prioridade. Os drivers dedicados continuam no caminho próprio.
+O teste só abre quando transporte, VID/PID, interface, hash do descritor, ID e comprimento do relatório coincidem. A interface USB usa seu próprio número e Bluetooth Classic usa 0 nesse campo. Um perfil e uma regra local já selecionados têm prioridade. Os drivers dedicados continuam no caminho próprio.
 
 ## Contribuir
 

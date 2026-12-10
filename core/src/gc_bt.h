@@ -68,6 +68,9 @@ typedef struct {
     void (*report)(void *ud, int bt_slot, const GcBtOrigin *origin, const uint8_t *rep, int len);
     void (*state)(void *ud, int bt_slot, const GcBtOrigin *origin, const GcBtPad *pad);
     void (*lost)(void *ud, int bt_slot, const GcBtOrigin *origin);
+    /* Opt in to atomic state/report delivery for successfully decoded frames. */
+    void (*frame)(void *ud, int bt_slot, const GcBtOrigin *origin, const GcBtPad *pad,
+                  const uint8_t *report, int length);
 } GcBtOps;
 
 /* Measured radio diagnostics (BT-R01). Everything here was observed by the

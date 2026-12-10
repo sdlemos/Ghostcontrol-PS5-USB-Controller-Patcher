@@ -81,7 +81,7 @@ static int setup_trace_target;
 static uint64_t setup_learning_sequence;
 static uint64_t auto_offer_connection;
 static GcAutoKey auto_offer_key;
-static int auto_offer_matches;
+static int auto_offer_matches, auto_saved_matches;
 static int setup_portable_learning;
 static struct {
     GcAutoProfile entry;
@@ -89,7 +89,7 @@ static struct {
     ScePadData mapped;
     uint32_t tested_buttons, tested_axes;
     uint64_t sequence;
-    int open, available, imported, target, metadata_set, confirmed;
+    int open, available, imported, locally_saved, target, metadata_set, confirmed;
     int axis_center, axis_low, axis_high, keep_trial;
 } auto_lab;
 static void autocompat_close(void)
@@ -363,8 +363,8 @@ static int autocompat_all_tested(void)
         if (auto_lab.entry.profile.hid_buttons[i].present) buttons |= 1u << i;
     for (int i = 0; i < GC_AXIS_COUNT; ++i)
         if (auto_lab.entry.profile.hid_axes[i].present) axes |= 1u << i;
-    return auto_lab.open && (buttons || axes) && buttons == auto_lab.tested_buttons &&
-        axes == auto_lab.tested_axes;
+    return auto_lab.open && (buttons || axes) && (auto_lab.locally_saved ||
+        (buttons == auto_lab.tested_buttons && axes == auto_lab.tested_axes));
 }
 
 static void autocompat_feed(const GcAutoKey *key, const GcHidLayout *layout,
@@ -428,10 +428,17 @@ static void autocompat_view(struct json_object *response, int leased)
         auto_offer_matches = !autocompat_path(path, sizeof path, &key, "incoming.profile") &&
             !autocompat_load(path, &checked) && gc_autocompat_same(&key, &checked.key) &&
             gc_autocompat_matches_layout(&checked, &layout);
+        auto_saved_matches = !autocompat_path(path, sizeof path, &key, NULL) &&
+            !autocompat_load(path, &checked) && gc_autocompat_same(&key, &checked.key) &&
+            gc_autocompat_matches_layout(&checked, &layout);
     }
+    json_object_object_add(o, "saved_profile_available", json_object_new_boolean(
+        eligible && !auto_lab.open && auto_saved_matches));
     json_object_object_add(o, "candidate_available", json_object_new_boolean(
         eligible && !auto_lab.open && auto_offer_matches));
     json_object_object_add(o, "eligible", json_object_new_boolean(eligible));
+    if (eligible) json_object_object_add(o, "transport", json_object_new_string(
+        key.transport == GC_AUTO_BT_CLASSIC ? "Bluetooth" : "USB"));
     json_object_object_add(o, "trial_loaded", json_object_new_boolean(eligible &&
         gc_service_inject_autocompat_active(&feat_setup_source) != 0));
     json_object_object_add(o, "open", json_object_new_boolean(auto_lab.open && leased));
@@ -440,7 +447,8 @@ static void autocompat_view(struct json_object *response, int leased)
         json_object_object_add(o, "brand", json_object_new_string(auto_lab.entry.brand));
         json_object_object_add(o, "model", json_object_new_string(auto_lab.entry.model));
         json_object_object_add(o, "revision", json_object_new_string(auto_lab.entry.revision));
-        json_object_object_add(o, "origin", json_object_new_string(auto_lab.imported ? "file" : "draft"));
+        json_object_object_add(o, "origin", json_object_new_string(
+            auto_lab.locally_saved ? "saved" : auto_lab.imported ? "file" : "draft"));
         json_object_object_add(o, "all_tested", json_object_new_boolean(current && autocompat_all_tested()));
         json_object_object_add(o, "trial", json_object_new_int(current ?
             gc_service_inject_autocompat_active(&feat_setup_source) : 0));
@@ -484,8 +492,9 @@ static int autocompat_path(char *path, size_t size, const GcAutoKey *key, const 
     } else {
         char hash[65];
         if (gc_ipc_hex_encode(key->descriptor, sizeof key->descriptor, hash, sizeof hash)) return -1;
-        n = snprintf(path, size, "%s/usb-%04x-%04x-%u-%u-%u-%s.profile",
-            dir, key->vid, key->pid, key->interface_number, key->report_id, key->report_length, hash);
+        n = snprintf(path, size, "%s/%s-%04x-%04x-%u-%u-%u-%s.profile",
+            dir, key->transport == GC_AUTO_BT_CLASSIC ? "bt-classic" : "usb",
+            key->vid, key->pid, key->interface_number, key->report_id, key->report_length, hash);
     }
     return n < 0 || (size_t)n >= size ? -1 : 0;
 }
@@ -1178,7 +1187,7 @@ static const char *autocompat_change(const char *cmd, const char *arg)
     GcHidLayout layout;
     uint8_t raw[GC_SERVICE_REPORT_MAX];
     uint64_t sequence = 0;
-    if (!autocompat_read(&key, &layout, raw, &sequence)) return "usb_hid_fingerprint_unavailable";
+    if (!autocompat_read(&key, &layout, raw, &sequence)) return "hid_fingerprint_unavailable";
     if (feat_setup.target >= 0 || feat_calibration.stage != GC_STICK_IDLE)
         return "finish_current_setup_first";
 
@@ -1203,7 +1212,8 @@ static const char *autocompat_change(const char *cmd, const char *arg)
         GcAutoProfile entry = {.key = key};
         if (preview) {
             snprintf(entry.brand, sizeof entry.brand, "Unknown");
-            snprintf(entry.model, sizeof entry.model, "USB %04x %04x", key.vid, key.pid);
+            snprintf(entry.model, sizeof entry.model, "%s %04x %04x",
+                key.transport == GC_AUTO_BT_CLASSIC ? "Bluetooth" : "USB", key.vid, key.pid);
             snprintf(entry.revision, sizeof entry.revision, "Unknown");
             entry.profile = feat_setup.profile;
             char portable[GC_AUTOCOMPAT_TEXT_MAX];
@@ -1226,6 +1236,7 @@ static const char *autocompat_change(const char *cmd, const char *arg)
         auto_lab.mapped = mapped;
         auto_lab.available = auto_lab.open = 1;
         auto_lab.imported = !preview;
+        auto_lab.locally_saved = saved;
         auto_lab.metadata_set = !preview;
         auto_lab.sequence = sequence;
         return NULL;
@@ -1252,6 +1263,7 @@ static const char *autocompat_change(const char *cmd, const char *arg)
         ScePadData mapped;
         if (!gc_autocompat_map(&auto_lab.entry, &key, &layout, raw, key.report_length, &mapped))
             return "report_format_unavailable";
+        auto_lab.locally_saved = 0;
         auto_lab.target = target;
         auto_lab.sequence = sequence;
         auto_lab.confirmed = 0;
@@ -1289,7 +1301,10 @@ static const char *autocompat_change(const char *cmd, const char *arg)
     if (length < 0 || autocompat_path(path, sizeof path, &key, share ? "contribution.profile" : NULL) ||
         gc_replace_private_regular(path, data, (size_t)length))
         return "could_not_save_verified_profile";
-    if (!share) auto_lab.keep_trial = 1;
+    if (!share) {
+        auto_lab.keep_trial = 1;
+        auto_saved_matches = 1;
+    }
     return NULL;
 }
 

@@ -43,6 +43,7 @@
 #include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#include <openssl/evp.h>
 
 #define USB_SLOTS 4
 #define USB_REPORT 64
@@ -658,7 +659,8 @@ static void retire_samples(int slot)
     auto_source[slot].neutral_pending = was_trial;
     memset(source_raw[slot], 0, sizeof source_raw[slot]); source_raw_length[slot] = 0;
     memset(&source_hid_values[slot], 0, sizeof source_hid_values[slot]);
-    memset(&source_hid_layout[slot], 0, sizeof source_hid_layout[slot]);
+    /* Discard input; a Classic connection still owns its negotiated descriptor. */
+    if (!bt_owned[slot]) memset(&source_hid_layout[slot], 0, sizeof source_hid_layout[slot]);
     output_allowed[slot] = want_add[slot] = 0;
     policy_generation[slot] = 0;
     fprintf(stderr, "inject: slot %d retire_samples (backend_added=%d)\n", slot, backend_added[slot]);
@@ -720,6 +722,18 @@ static int on_ready(void *ud, int source, const GcBtOrigin *origin, const GcBtCo
     int slot;
     (void)ud;
     if (source < 0 || source >= GC_BT_MAX_PADS || !controller || !origin_valid(origin)) return -1;
+    GcHidLayout portable = {0};
+    if (controller->instance_transport == GC_INSTANCE_TRANSPORT_CLASSIC &&
+        controller->instance_proof == GC_INSTANCE_PROOF_CLASSIC_PEER &&
+        controller->vid && controller->pid && !strcmp(controller->profile, "Generic HID") &&
+        controller->desc_len > 0 && controller->desc_len <= (int)sizeof controller->desc &&
+        !gc_hid_parse_descriptor(controller->desc, (size_t)controller->desc_len, &portable) &&
+        gc_autocompat_single_input(&portable, portable.input_report_id)) {
+        unsigned size = 0;
+        if (!EVP_Digest(controller->desc, (size_t)controller->desc_len, portable.descriptor_sha256,
+            &size, EVP_sha256(), NULL) || size != sizeof portable.descriptor_sha256)
+            memset(portable.descriptor_sha256, 0, sizeof portable.descriptor_sha256);
+    }
     if (!source_dispatch_lock()) return -1;
     source_snapshot_lock();
     int existing = bt_map[source];
@@ -773,6 +787,7 @@ static int on_ready(void *ud, int source, const GcBtOrigin *origin, const GcBtCo
              !strcmp(controller->profile, "ds4") ? "ds4" : "hid");
     snprintf(info->name, sizeof info->name, "%s", controller->profile);
     snprintf(info->transport, sizeof info->transport, "bluetooth");
+    source_hid_layout[slot] = portable;
     info->vid = controller->vid; info->pid = controller->pid;
     info->preference = controller->preference;
     info->slot = slot; info->connected = 1;
@@ -793,7 +808,8 @@ static int on_ready(void *ud, int source, const GcBtOrigin *origin, const GcBtCo
     return 0;
 }
 
-static void on_state(void *ud, int slot, const GcBtOrigin *origin, const GcBtPad *pad)
+static void on_frame(void *ud, int slot, const GcBtOrigin *origin, const GcBtPad *pad,
+                     const uint8_t *raw, int length)
 {
     pad_state st;
     (void)ud;
@@ -828,8 +844,27 @@ static void on_state(void *ud, int slot, const GcBtOrigin *origin, const GcBtPad
         ++sample_sequence[slot];
         last_valid[slot] = binding_observed[slot] = 1;
         source_info[slot].input_available = 1;
+        if (raw && length > 0 && length <= GC_SERVICE_REPORT_MAX) {
+            raw_sample(slot, raw, (size_t)length);
+            const GcHidLayout *layout = &source_hid_layout[slot];
+            const uint8_t report_id = layout->numbered ? raw[0] : 0;
+            if (gc_autocompat_single_input(layout, report_id)) {
+                GcAutoSource *a = &auto_source[slot];
+                a->key = (GcAutoKey){.transport = GC_AUTO_BT_CLASSIC,
+                    .vid = source_info[slot].vid, .pid = source_info[slot].pid,
+                    .report_length = (uint16_t)length, .report_id = report_id};
+                memcpy(a->key.descriptor, layout->descriptor_sha256, sizeof a->key.descriptor);
+                memcpy(a->raw, raw, (size_t)length);
+                a->sequence = sample_sequence[slot];
+            }
+        }
     }
     source_snapshot_unlock();
+}
+
+static void on_state(void *ud, int slot, const GcBtOrigin *origin, const GcBtPad *pad)
+{
+    on_frame(ud, slot, origin, pad, NULL, 0);
 }
 
 static void on_report(void *ud, int source, const GcBtOrigin *origin, const uint8_t *raw, int length)
@@ -860,7 +895,7 @@ static void on_lost(void *ud, int source, const GcBtOrigin *origin)
 }
 
 static const GcBtOps inject_ops = {
-    NULL, on_ready, on_report, on_state, on_lost
+    .ready = on_ready, .report = on_report, .state = on_state, .lost = on_lost, .frame = on_frame
 };
 
 const GcBtOps *gc_service_inject_ops(void)
@@ -2878,7 +2913,7 @@ static int autocompat_slot(const GcServiceSource *expected)
 {
     const int slot = checked_source_slot(expected);
     const uint8_t absent[32] = {0};
-    if (slot < 0 || !usb_owned[slot] || !last_valid[slot] ||
+    if (slot < 0 || (!usb_owned[slot] && !bt_owned[slot]) || !last_valid[slot] ||
         !auto_source[slot].sequence || auto_source[slot].sequence != sample_sequence[slot] ||
         !memcmp(auto_source[slot].key.descriptor, absent, sizeof absent))
         return -1;

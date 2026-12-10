@@ -6,7 +6,10 @@
 #define GC_AUTOCOMPAT_TEXT_MAX 4096
 #define GC_AUTOCOMPAT_LABEL_MAX 48
 
+typedef enum { GC_AUTO_USB, GC_AUTO_BT_CLASSIC } GcAutoTransport;
+
 typedef struct {
+    GcAutoTransport transport;
     uint8_t descriptor[32];
     uint16_t vid, pid, report_length;
     uint8_t interface_number, report_id;

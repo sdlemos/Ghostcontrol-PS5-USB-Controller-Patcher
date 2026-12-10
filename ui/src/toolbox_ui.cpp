@@ -2053,7 +2053,7 @@ void ToolboxUi::update(const hui::InputFrame &input, float dt, hui::ui::Feedback
             !row_capability_supported(*selected, service) || !picker_fresh(*selected) ||
             json_raw_value(json_raw_value(service.status_json, "capabilities"), "device_inventory") != "true" ||
             !ServiceSnapshot::parse_setup_sources(fetch.body, sources) || sources.empty()) {
-            show_toast("No controller is ready for setup. Reconnect it and try again."); return;
+            show_toast("Nenhum controle pronto. Conecte por USB ou pareie por Bluetooth e pressione um botão."); return;
         }
         OverlayRequest request;
         request.kind = OverlayKind::picker; request.title = selected->label;

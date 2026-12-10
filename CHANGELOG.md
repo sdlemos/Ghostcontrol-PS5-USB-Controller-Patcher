@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.4.0-beta.2 · AutoCompat Bluetooth
+
+- O Compatibility Lab oferece pareamento pela própria aba e mapeamento portátil USB HID ou Bluetooth Classic HID genérico, com seleção pelo transporte e pelo descritor.
+- Perfis salvos para o mesmo formato podem ser reabertos sem reaprender os controles. O novo enlace ainda precisa enviar uma entrada válida para o ensaio.
+- O Bluetooth Classic repete solicitações de autenticação ou criptografia recusadas com intervalo e registra em qual etapa o enlace parou. Reconexões de DS4 Sony identificados tentam a autenticação mais cedo.
+- A prévia Bluetooth usa o relatório aceito e o estado decodificado da mesma amostra. O transporte faz parte da identidade de cada perfil.
+
 ## 2.4.0-beta.1 · AutoCompat experimental
 
 - A aba **Compatibility Lab** aprende e verifica ligações a um relatório USB HID, com prévia dos botões e eixos e confirmação de saída virtual separada do teste em jogo.

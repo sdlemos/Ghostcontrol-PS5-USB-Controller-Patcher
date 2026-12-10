@@ -117,7 +117,7 @@ TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
     page.scene = TaskScene::setup;
     page.eyebrow = "Compatibility Lab";
     page.title = "Set up your controller";
-    page.lead = "Choose a controller for guided mapping or stick calibration.";
+    page.lead = "Conecte um controle por USB ou Bluetooth para mapear ou testar.";
     /* The four steps are the wizard's real states. Their labels are filled from
      * what the service reports at that moment (the control it is asking for,
      * the draft it already holds), page.step moves only on SETUP_STATUS, and
@@ -163,6 +163,7 @@ TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
         const auto buttons = text(lab, "buttons_text");
         page.facts.push_back({"Botões na prévia", buttons.empty() ? "Nenhum" : buttons});
         page.facts.push_back({"Analógicos", text(lab, "axes_text")});
+        page.facts.push_back({"Transporte", text(lab, "transport")});
         if (!current) {
             page.status = "A entrada do controle mudou";
             page.detail = text(lab, "message");
@@ -183,7 +184,7 @@ TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
             task_button(page, catalog, "Testar próximo", "Testar próximo");
         } else if (trial == "0") {
             page.step = 1;
-            page.status = "Testes da prévia concluídos";
+            page.status = text(lab, "origin") == "saved" ? "Perfil local encontrado" : "Testes da prévia concluídos";
             page.detail = "Ative o perfil para esta conexão. Abra um jogo e confira os comandos.";
             task_button(page, catalog, "Testar no PS5", "Testar no PS5");
         } else if (!game_confirmed) {
@@ -335,7 +336,13 @@ TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
             page.detail = can_edit
                 ? "A plugged controller already has a profile. Choose it to edit that profile."
                 : "Connect a controller by USB or Bluetooth, then choose it to start setup.";
-        task_button(page, catalog, "Choose controller", can_edit ? "Edit controller" : "Choose controller");
+        task_button(page, catalog, "Choose controller", can_edit ? "Editar controle" : "Escolher USB ou Bluetooth");
+        if (json_raw_value(caps, "bluetooth") == "true") {
+            unsigned long long seconds = 0;
+            if (positive_seconds(json_raw_value(view.bluetooth_json, "pairing"), seconds))
+                page.facts.push_back({"Bluetooth", "Buscando · " + std::to_string(seconds) + " s"});
+            else task_button(page, catalog, "Parear Bluetooth", "Parear Bluetooth");
+        }
         return page;
     }
     if (json_raw_value(view.setup_json, "source_valid") == "false") {
@@ -383,17 +390,22 @@ TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
         }
         if (lab_eligible) {
             const bool offer = json_raw_value(lab, "candidate_available") == "true";
-            if (offer) {
+            const bool saved = json_raw_value(lab, "saved_profile_available") == "true";
+            if (offer && !saved && !preview) {
                 page.status = "Perfil de teste encontrado";
                 page.detail = "O formato coincide com o controle conectado. Você pode testar o perfil antes de ativá-lo.";
                 task_button(page, catalog, "Importar perfil de teste", "Testar perfil disponível");
             } else if (preview) task_button(page, catalog, "Testar mapeamento", "Testar mapeamento");
-            else task_button(page, catalog, "Importar perfil de teste", "Importar perfil de teste");
+            else if (saved) {
+                page.status = "Perfil local disponível";
+                page.detail = "O mesmo formato HID foi encontrado. Abra o perfil salvo para testar a conexão atual.";
+                task_button(page, catalog, "Abrir perfil salvo", "Usar perfil salvo");
+            } else task_button(page, catalog, "Importar perfil de teste", "Importar perfil de teste");
             if (json_raw_value(lab, "trial_loaded") == "true")
                 task_button(page, catalog, "Desativar perfil de teste", "Reverter");
             else task_button(page, catalog, "Aprender perfil portátil", "Mapear controle");
-            if (!preview) task_button(page, catalog, "Abrir perfil salvo", "Abrir perfil salvo");
-            else task_button(page, catalog, "Save", "Save mappings");
+            if (preview) task_button(page, catalog, "Save", "Save mappings");
+            else if (saved && offer) task_button(page, catalog, "Importar perfil de teste", "Testar perfil disponível");
         } else {
             task_button(page, catalog, "Start", "Start guided");
             task_button(page, catalog, "Save", "Save mappings");
@@ -419,7 +431,7 @@ TaskPage bluetooth_task(const Section &catalog, const ServiceSnapshot::View &vie
     page.scene = TaskScene::bluetooth;
     page.eyebrow = "Bluetooth";
     page.title = "Connect over Bluetooth";
-    page.lead = "Choose Pair controller here. With the controller off and unplugged, hold SHARE + PS (DualShock 4) or Create + PS (DualSense) until the light bar blinks.";
+    page.lead = "Selecione Parear. No Joy-Con, segure SYNC até os LEDs piscarem. No DualShock 4, segure SHARE + PS até a luz piscar.";
     if (!service_available(page, view)) return page;
     if (json_raw_value(json_raw_value(view.status_json, "capabilities"), "bluetooth") != "true") {
         page.status = "Bluetooth unavailable";
