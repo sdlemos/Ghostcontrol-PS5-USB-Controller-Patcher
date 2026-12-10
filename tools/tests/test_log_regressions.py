@@ -38,6 +38,9 @@ diag = extract_function(source, 'void host_diag_get(')
 lookup = (extract_function(source, 'link_t *link_by_addr(') + '\n' +
           extract_function(source, 'static link_t *link_by_handle('))
 cancel_call = extract_function(source, 'static void cancel_call_to(')
+create_status = '\n'.join(extract_function(source, name) for name in (
+    'static link_t *outgoing_classic(', 'static void hold_add(',
+    'static void report_existing_link(', 'static void classic_create_status('))
 late_completion = extract_function(source, 'if (l->cancel_requested && ev[2] == 0)')
 status = source.split('if (len >= 6 && le16(ev + 4) == OP_INQUIRY) {', 1)[1].split(
     '\n        /* A refused Inquiry Cancel', 1)[0]
@@ -77,6 +80,7 @@ void link_free(host_t *h, link_t *l) {
 LINK_CANCEL
 LOOKUP
 CANCEL_CALL
+CREATE_STATUS
 static void late_classic_completion(host_t *h, link_t *l, const unsigned char *ev) {
     do { LATE_COMPLETION } while (0);
 }
@@ -251,6 +255,11 @@ int main(void) {
     cancel_call_to(&state.host, pending->addr);
     assert(sends == 1 && last_op == OP_CREATE_CONNECTION_CANCEL && !pending->cancel_sent);
     assert(pending->cancel_requested);
+    pending->create_status_pending = 1;
+    assert(outgoing_classic(&state.host) == pending);
+    classic_create_status(&state.host, 0);
+    classic_create_status(&state.host, 0x0B);
+    assert(outgoing_classic(&state.host) == pending && !pending->create_status_pending && frees == 0);
     link_disconnect(&state.host, pending, "no connection");
     assert(sends == 1 && frees == 0 && pending->used);
     clock_ms = 3500; fake_send_ok = 1;
@@ -266,6 +275,9 @@ int main(void) {
     late_classic_completion(&state.host, pending, completion);
     assert(sends == 3 && last_op == OP_DISCONNECT && pending->connected && pending->disconnecting);
     assert(pending->handle == 0x46 && pending->cancel_requested && !pending->remote_pending);
+    *pending = (link_t){.used=1, .pairing=1, .remote_pending=1, .create_status_pending=1};
+    classic_create_status(&state.host, 0x0B);
+    assert(!pending->used && frees == 1 && sends == 3);
     *pending = (link_t){.used=1, .pairing=1, .connected=1};
     host_diag_get(&state.host, &diagnostics);
     assert(!strcmp(diagnostics.classic_pair_stage, "authenticating"));
@@ -296,7 +308,7 @@ int main(void) {
     assert(rmdir(work) == 0);
     return 0;
 }
-'''.replace('LAYOUT', layout).replace('FIND', find).replace('STORE', store).replace('FORGET', forget).replace('START', start).replace('SECURITY', security).replace('AUTH_REFUSED', auth_refused).replace('FRAME_DISPATCH', frame_dispatch).replace('LINK_CANCEL', disconnect).replace('LOOKUP', lookup).replace('CANCEL_CALL', cancel_call).replace('LATE_COMPLETION', late_completion).replace('HOST_DIAG', diag).replace('STATUS', status)
+'''.replace('LAYOUT', layout).replace('FIND', find).replace('STORE', store).replace('FORGET', forget).replace('START', start).replace('SECURITY', security).replace('AUTH_REFUSED', auth_refused).replace('FRAME_DISPATCH', frame_dispatch).replace('LINK_CANCEL', disconnect).replace('LOOKUP', lookup).replace('CANCEL_CALL', cancel_call).replace('CREATE_STATUS', create_status).replace('LATE_COMPLETION', late_completion).replace('HOST_DIAG', diag).replace('STATUS', status)
 
 with tempfile.TemporaryDirectory(prefix='ghostcontrol-tests-') as directory:
     work = Path(directory)

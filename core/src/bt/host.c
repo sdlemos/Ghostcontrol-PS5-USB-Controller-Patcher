@@ -1383,12 +1383,22 @@ static void cancel_call_to(host_t *h, const unsigned char *addr)
     link_disconnect(h, l, "excluded controller");
 }
 
+static link_t *outgoing_classic(host_t *h)
+{
+    for (int i = 0; i < HOST_MAX_PADS; ++i) {
+        link_t *l = &h->links[i];
+        if (l->used && !l->le && !l->connected && l->remote_pending == 1) return l;
+    }
+    return NULL;
+}
+
 static void pair_with(host_t *h, const unsigned char *rec)
 {
     unsigned char p[13];
     link_t *l;
 
-    if (h->closing || link_by_addr(h, rec)) return;
+    /* Classic Create Command Status has no address. Keep one local request in flight. */
+    if (h->closing || outgoing_classic(h) || link_by_addr(h, rec)) return;
     db_rec *bond = db_find(h, rec);
     if (bond) {
         if (now_ms() < bond->reconnect_after) return;
@@ -1419,6 +1429,7 @@ static void pair_with(host_t *h, const unsigned char *rec)
     put16(p + 10, le16(rec + 11) | 0x8000);   /* clock offset, valid */
     p[12] = 1;                          /* allow role switch */
     l->remote_pending = 1;
+    l->create_status_pending = 1;
     if (!send_cmd(h, OP_CREATE_CONNECTION, p, 13)) {
         if (!h->dead) link_free(h, l);
         log_line("pad %s: could not send Classic connection request", addr_str(rec));
@@ -1500,25 +1511,22 @@ static void report_existing_link(host_t *h, const unsigned char *addr)
 {
     if (h->purge_at && now_ms() - h->purge_at < 60000) return;
     h->purge_at = now_ms();
-    log_line("pad %s: a connection already exists and the controller named no handle for it; "
-             "left alone (it may be the console's own link)", addr_str(addr));
+    log_line("pad %s: an existing connection was left alone; it may belong to the console",
+             addr_str(addr));
 }
 
-/* The one "connection already exists" answer that names a handle: a Connection
- * Complete with status 0x0B carrying the existing link's handle for the address
- * this process was paging. That link is the one we asked for, so it -- and only
- * it -- is closed, to make the next call succeed. */
-static void close_named_existing_link(host_t *h, link_t *l, unsigned handle)
+static void classic_create_status(host_t *h, unsigned status)
 {
-    unsigned char p[3];
-
-    if (!l->pairing || !l->remote_pending || l->connected || handle == 0 || handle > 0x0EFF) return;
-    if (is_banned(h, l->addr)) return;
-    put16(p, handle);
-    p[2] = 0x13;                        /* remote user terminated */
-    send_cmd(h, OP_DISCONNECT, p, 3);
-    log_line("pad %s: connection already exists on handle %#05x, the link this process asked for: closing it",
-             addr_str(l->addr), handle);
+    link_t *l = outgoing_classic(h);
+    if (!l || !l->create_status_pending) return;
+    l->create_status_pending = 0;
+    if (status == 0) return;
+    if (status == 0x0B) {
+        hold_add(h, l->addr);
+        report_existing_link(h, l->addr);
+    }
+    log_line("pad %s: connection refused (status %#04x)", addr_str(l->addr), status);
+    link_free(h, l);
 }
 
 static void classic_auth_refused(host_t *h, unsigned status)
@@ -1638,10 +1646,8 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         }
         if (ev[2] != 0) {
             if (ev[2] == 0x0B && !l->cancel_requested) {
-                unsigned named = le16(ev + 3) & 0x0FFF;
                 hold_add(h, l->addr);
-                if (named) close_named_existing_link(h, l, named);
-                else report_existing_link(h, l->addr);
+                report_existing_link(h, l->addr);
             }
             log_line("pad %s: connection failed (status %#04x)", addr_str(l->addr), ev[2]);
             link_free(h, l);
@@ -1759,6 +1765,8 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
                 l->auth_sent_at = now_ms();
             }
             log_line("pad %s: negative link key reply status %#04x", addr_str(l->addr), ev[5]);
+            if (ev[5] != 0 && l->connected)
+                link_disconnect(h, l, "radio refused link key reply");
         }
         if (!h->closing) le_on_cmd_complete(h, le16(ev + 3), ev + 5, len - 5);
         break;
@@ -1795,28 +1803,12 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
             } else le_on_create_status(h, ev + 2, 4);
             break;
         }
-        if (len < 6 || ev[2] == 0) break;
-        if (le16(ev + 4) == OP_CREATE_CONNECTION && ev[2] == 0x0B) {
-            /* A Command Status names no handle, and the radio is shared:
-             * nothing is closed on this answer. The links it refers to are
-             * retired below, so the search moves on. */
-            for (i = 0; i < HOST_MAX_PADS; i++)
-                if (h->links[i].used && h->links[i].pairing && !h->links[i].connected) {
-                    hold_add(h, h->links[i].addr);
-                    report_existing_link(h, h->links[i].addr);
-                }
+        if (len >= 6 && le16(ev + 4) == OP_CREATE_CONNECTION) {
+            classic_create_status(h, ev[2]);
+            break;
         }
-        if (le16(ev + 4) == OP_CREATE_CONNECTION || le16(ev + 4) == 0x200D) {
-            int want_le = le16(ev + 4) == 0x200D;
-            for (i = 0; i < HOST_MAX_PADS; i++) {
-                l = &h->links[i];
-                if (l->used && !l->connected && l->le == want_le &&
-                    (l->pairing || want_le)) {
-                    log_line("pad %s: connection refused (status %#04x)", addr_str(l->addr), ev[2]);
-                    link_free(h, l);
-                }
-            }
-        } else if (le16(ev + 4) == OP_AUTH_REQUESTED) {
+        if (len < 6 || ev[2] == 0) break;
+        if (le16(ev + 4) == OP_AUTH_REQUESTED) {
             classic_auth_refused(h, ev[2]);
         } else if (le16(ev + 4) == OP_SET_ENCRYPTION) {
             /* Only the handle-bearing Encryption Change can schedule a
@@ -1866,7 +1858,8 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
                 send_cmd(h, OP_LINK_KEY_REPLY, p, 22);
             } else {
                 l->auth_key_reply_pending = 1;
-                send_cmd(h, OP_LINK_KEY_NEG_REPLY, ev + 2, 6);
+                if (!send_cmd(h, OP_LINK_KEY_NEG_REPLY, ev + 2, 6) && !h->dead && l->connected)
+                    link_disconnect(h, l, "could not send link key reply");
             }
         }
         break;
