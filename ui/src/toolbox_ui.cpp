@@ -4,7 +4,7 @@
 #include "bt_diagnostic_reader.hpp"
 #include "json_reply.hpp"
 #include "overlay_dispatch.hpp"
-#include "../../core/src/gc_product_version.h"
+#include "gc_product_version.h"
 
 #include "app_log.hpp"
 #include "core/save_file.hpp"

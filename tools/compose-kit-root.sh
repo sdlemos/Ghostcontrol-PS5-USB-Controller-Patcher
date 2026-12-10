@@ -79,9 +79,8 @@ done
 cp -a "$app/src" "$out/src/ghostcontrol"
 # OpenProspero is not part of this build. Do not compile its runtime stub.
 rm -f "$out/src/ghostcontrol/openprospero_runtime.c"
-# The only core code admitted into the owning app is the pure bounded pad wire
-# contract. Never copy gc_main, remote readers, bridge code or privilege helpers.
-for contract in gc_app_pad.h gc_app_pad.c; do
+# The app needs the bounded pad wire contract and the shared product version.
+for contract in gc_app_pad.h gc_app_pad.c gc_product_version.h; do
     [[ -f $app/../core/src/$contract ]] || {
         echo "missing app-pad contract: $contract" >&2; exit 2; }
     cp "$app/../core/src/$contract" "$out/src/ghostcontrol/$contract"
