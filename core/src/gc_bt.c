@@ -307,6 +307,10 @@ static void capture_radio(GcBt *bt)
     d->reset_attempts = hd.reset_attempts;
     d->at_last_rx_ms = hd.last_rx_ms;
     snprintf(d->classic_pair_stage, sizeof d->classic_pair_stage, "%s", hd.classic_pair_stage);
+    snprintf(d->classic_pair_outcome, sizeof d->classic_pair_outcome, "%s", hd.classic_pair_outcome);
+    d->classic_pair_status = hd.classic_pair_status;
+    d->classic_pair_attempts = hd.classic_pair_attempts;
+    d->classic_ssp_error = hd.classic_ssp_error;
 }
 
 static void set_state(GcBt *bt, int state, const char *reason)

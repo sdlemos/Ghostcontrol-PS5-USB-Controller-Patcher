@@ -46,6 +46,8 @@ typedef struct {
     long repage_at;                 /* when the next call is due; 0: none */
     int in_repage;
     int fresh_left;                 /* links that may be made again this search */
+    unsigned pair_session, pair_attempts, pair_status, pair_ssp_error;
+    const char *pair_outcome;       /* fixed diagnostic token, never a device name */
 
     /* Addresses that answered "connection already exists", not called again
      * for a while. */
@@ -1162,6 +1164,16 @@ static void fill_pad_info(const host_t *h, const link_t *l, pad_info *info)
     }
 }
 
+static void classic_pair_result(host_t *h, link_t *l, const char *outcome, unsigned status)
+{
+    host_storage *bs = (host_storage *)h;
+    if (l->le || !l->pairing || !l->pair_session || l->pair_session != bs->pair_session ||
+        l->pair_result_recorded || l->forgotten || l->cancel_requested || h->closing) return;
+    l->pair_result_recorded = 1;
+    bs->pair_outcome = outcome;
+    bs->pair_status = status;
+}
+
 void link_ready(host_t *h, link_t *l)
 {
     pad_info info;
@@ -1169,6 +1181,7 @@ void link_ready(host_t *h, link_t *l)
     host_origin origin = captured_origin(h, l);
     if (h->dead || h->closing || l->forgotten || !origin.occurrence || !l->prof) return;
     l->ready = 1;
+    classic_pair_result(h, l, "hid_ready", 0);
     fill_pad_info(h, l, &info);
     log_line("pad %s: ready as %s in slot %d", addr_str(l->addr), l->prof->name, slot_of(h, l));
     if (((host_storage *)h)->qualified)
@@ -1416,6 +1429,9 @@ static void pair_with(host_t *h, const unsigned char *rec)
         return;
     }
     l->pairing = 1;
+    host_storage *bs = (host_storage *)h;
+    l->pair_session = bs->pair_session;
+    ++bs->pair_attempts;
     l->cod = cod_of(rec);
     memcpy(((host_storage *)h)->last_call, rec, sizeof ((host_storage *)h)->last_call);
     if (!((host_storage *)h)->in_repage)
@@ -1431,7 +1447,10 @@ static void pair_with(host_t *h, const unsigned char *rec)
     l->remote_pending = 1;
     l->create_status_pending = 1;
     if (!send_cmd(h, OP_CREATE_CONNECTION, p, 13)) {
-        if (!h->dead) link_free(h, l);
+        if (!h->dead) {
+            classic_pair_result(h, l, "radio_send_failed", 0);
+            link_free(h, l);
+        }
         log_line("pad %s: could not send Classic connection request", addr_str(rec));
         return;
     }
@@ -1525,6 +1544,7 @@ static void classic_create_status(host_t *h, unsigned status)
         hold_add(h, l->addr);
         report_existing_link(h, l->addr);
     }
+    classic_pair_result(h, l, "connection_failed", status);
     log_line("pad %s: connection refused (status %#04x)", addr_str(l->addr), status);
     link_free(h, l);
 }
@@ -1649,6 +1669,7 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
                 hold_add(h, l->addr);
                 report_existing_link(h, l->addr);
             }
+            classic_pair_result(h, l, "connection_failed", ev[2]);
             log_line("pad %s: connection failed (status %#04x)", addr_str(l->addr), ev[2]);
             link_free(h, l);
             break;
@@ -1681,10 +1702,14 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
             db_rec *bond = db_find(h, link_identity(l));
             if (bond) bond->reconnect_after = now_ms() + T_USER_RECONNECT;
         }
-        if (!l->le && !l->ready)
-            log_line("pad %s: setup stopped at %s (reason %#04x)", addr_str(l->addr),
-                !l->auth_ok ? "authentication" : !l->enc_on ? "encryption" :
-                !l->prof ? "service discovery" : "HID channels", ev[5]);
+        if (!l->le && !l->ready) {
+            const char *stage = !l->auth_ok ? "authentication" : !l->enc_on ? "encryption" :
+                !l->prof ? "service discovery" : "HID channels";
+            const char *outcome = !l->auth_ok ? "auth_link_lost" :
+                !l->enc_on ? "encrypt_link_lost" : "hid_link_lost";
+            classic_pair_result(h, l, outcome, ev[5]);
+            log_line("pad %s: setup stopped at %s (reason %#04x)", addr_str(l->addr), stage, ev[5]);
+        }
         log_line("pad %s: disconnected (reason %#04x)", addr_str(l->addr), ev[5]);
         link_free(h, l);
         break;
@@ -1698,6 +1723,7 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
             log_line("pad %s: authentication complete", addr_str(l->addr));
             break;
         }
+        classic_pair_result(h, l, "authentication_failed", ev[2]);
         log_line("pad %s: authentication failed (status %#04x)", addr_str(l->addr), ev[2]);
         /* Disconnect the unauthenticated link. The saved bond remains
          * available for another attempt or explicit replacement in Pair. */
@@ -1765,8 +1791,15 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
                 l->auth_sent_at = now_ms();
             }
             log_line("pad %s: negative link key reply status %#04x", addr_str(l->addr), ev[5]);
-            if (ev[5] != 0 && l->connected)
+            if (ev[5] != 0 && l->connected) {
+                classic_pair_result(h, l, "radio_reply_failed", ev[5]);
                 link_disconnect(h, l, "radio refused link key reply");
+            }
+        }
+        if (len >= 12 && le16(ev + 3) == OP_IO_CAP_REPLY &&
+            (l = link_by_addr(h, ev + 6)) && l->ssp_io_reply_pending) {
+            l->ssp_io_reply_pending = 0;
+            log_line("pad %s: local SSP capability reply status %#04x", addr_str(l->addr), ev[5]);
         }
         if (!h->closing) le_on_cmd_complete(h, le16(ev + 3), ev + 5, len - 5);
         break;
@@ -1858,8 +1891,10 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
                 send_cmd(h, OP_LINK_KEY_REPLY, p, 22);
             } else {
                 l->auth_key_reply_pending = 1;
-                if (!send_cmd(h, OP_LINK_KEY_NEG_REPLY, ev + 2, 6) && !h->dead && l->connected)
+                if (!send_cmd(h, OP_LINK_KEY_NEG_REPLY, ev + 2, 6) && !h->dead && l->connected) {
+                    classic_pair_result(h, l, "radio_send_failed", 0);
                     link_disconnect(h, l, "could not send link key reply");
+                }
             }
         }
         break;
@@ -1885,12 +1920,17 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         p[6] = 0x03;                    /* NoInputNoOutput */
         p[7] = 0x00;                    /* no OOB data */
         p[8] = 0x04;                    /* general bonding, no MITM */
-        send_cmd(h, OP_IO_CAP_REPLY, p, 9);
+        if (send_cmd(h, OP_IO_CAP_REPLY, p, 9)) {
+            l->ssp_io_reply_pending = 1;
+        } else if (!h->dead) {
+            log_line("pad %s: could not send SSP capability reply", addr_str(l->addr));
+        }
         break;
 
     case 0x32:  /* IO Capability Response */
         if (len < 11 || !(l = link_by_addr(h, ev + 2))) break;
         l->auth_peer_seen = 1;
+        log_line("pad %s: remote SSP capability received", addr_str(l->addr));
         break;
 
     case 0x33:  /* User Confirmation Request */
@@ -1902,6 +1942,9 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
     case 0x36:  /* Simple Pairing Complete, status and peer address */
         if (len < 9 || !(l = link_by_addr(h, ev + 3))) break;
         l->auth_peer_seen = 1;
+        if (ev[2] && l->pair_session && l->pair_session == ((host_storage *)h)->pair_session &&
+            !l->cancel_requested && !l->forgotten)
+            ((host_storage *)h)->pair_ssp_error = ev[2];
         log_line("pad %s: SSP completed with status %#04x", addr_str(l->addr), ev[2]);
         break;
 
@@ -1972,11 +2015,15 @@ static void link_step(host_t *h, link_t *l, long now)
         return;
     }
     if (!l->connected) {
-        if (now - l->t_create > T_CONN_TIMEOUT) link_disconnect(h, l, "no connection");
+        if (now - l->t_create > T_CONN_TIMEOUT) {
+            classic_pair_result(h, l, "connect_timeout", 0);
+            link_disconnect(h, l, "no connection");
+        }
         return;
     }
     if (l->disconnecting) return;
     if (!l->ready && now - l->t_conn > T_SETUP_TIMEOUT) {
+        classic_pair_result(h, l, !l->auth_ok ? "auth_timeout" : "setup_timeout", 0);
         link_disconnect(h, l, "setup did not finish");
         return;
     }
@@ -2217,9 +2264,13 @@ int host_pair(host_t *h, int seconds)
     /* A new search starts from a clean slate: no wait inherited from the last
      * one. The session's excluded addresses are kept -- they are identities
      * of the console's own pads, not search state. */
-    ((host_storage *)h)->defer_at = 0;
-    ((host_storage *)h)->repage_at = 0;
-    ((host_storage *)h)->fresh_left = FRESH_LINK_TRIES;
+    host_storage *bs = (host_storage *)h;
+    bs->defer_at = 0;
+    bs->repage_at = 0;
+    bs->fresh_left = FRESH_LINK_TRIES;
+    if (++bs->pair_session == 0) ++bs->pair_session;
+    bs->pair_attempts = bs->pair_status = bs->pair_ssp_error = 0;
+    bs->pair_outcome = NULL;
     h->pair_until = now_ms() + (long)seconds * 1000;
     log_line("pairing: searching for %d s", seconds);
     return 1;
@@ -2265,6 +2316,12 @@ void host_diag_get(const host_t *h, host_diag *out)
     out->probes_sent = h->probes_sent;
     out->reset_attempts = h->reset_attempts;
     out->last_rx_ms = h->heard_ms;
+    const host_storage *bs = (const host_storage *)h;
+    if (bs->pair_outcome)
+        snprintf(out->classic_pair_outcome, sizeof out->classic_pair_outcome, "%s", bs->pair_outcome);
+    out->classic_pair_status = bs->pair_status;
+    out->classic_pair_attempts = bs->pair_attempts;
+    out->classic_ssp_error = bs->pair_ssp_error;
     for (int i = 0; i < HOST_MAX_PADS; ++i) {
         const link_t *l = &h->links[i];
         if (!l->used || !l->pairing || l->le || l->ready) continue;

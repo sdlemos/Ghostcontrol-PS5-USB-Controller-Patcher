@@ -31,10 +31,13 @@ int gc_support_report_write(const char *root, const GcSupportSlot *slots, size_t
     n = snprintf(text, sizeof text,
                  "Ghostcontrol %s (revision %s)\nTCP 3232 at startup: %s (code %d)\n"
                  "Bluetooth radio: %s; open failures=%u; transport losses=%u\n"
+                 "Classic pairing: %s; attempts=%u; HCI code=0x%02x; last SSP error=0x%02x\n"
                  "Controller slots: %zu\n",
                  report_token(system->version), report_token(system->revision),
                  tcp, system->startup_tcp_error, system->radio_open ? "open" : "closed",
-                 system->radio_open_failures, system->radio_transport_losses, count);
+                 system->radio_open_failures, system->radio_transport_losses,
+                 report_token(system->classic_pair_outcome), system->classic_pair_attempts,
+                 system->classic_pair_status, system->classic_ssp_error, count);
     if (n < 0 || (size_t)n >= sizeof text) return -1;
     size_t used = (size_t)n;
     for (size_t i = 0; i < count; ++i) {

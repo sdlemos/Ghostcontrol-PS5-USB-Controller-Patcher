@@ -1,0 +1,58 @@
+name: Teste de compatibilidade de controle
+description: Registre o resultado de um teste de USB, Bluetooth ou AutoCompat no PS5.
+title: "[Controle] Marca e modelo"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Registre também os testes que funcionaram. Em **Diagnostics → Export support report**, gere o relatório resumido. Confira os arquivos antes de compartilhar e retire endereços Bluetooth, chaves, números de série individuais e IDs de conta.
+  - type: input
+    id: environment
+    attributes:
+      label: Versão da Toolbox, revisão do ELF e firmware do PS5
+      placeholder: "Exemplo 2.4.0-beta.4, revisão ABC123, PS5 11.60"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Marca, modelo e revisão comercial do controle
+      description: Inclua VID/PID se aparecer no relatório.
+    validations:
+      required: true
+  - type: dropdown
+    id: transport
+    attributes:
+      label: Transporte
+      options:
+        - USB
+        - Bluetooth Classic
+        - Bluetooth LE
+        - Bluetooth (tipo desconhecido)
+    validations:
+      required: true
+  - type: dropdown
+    id: outcome
+    attributes:
+      label: Resultado
+      options:
+        - Não apareceu na busca ou no USB
+        - Apareceu e não autenticou ou conectou
+        - Conectou sem entrada ou mapeamento correto
+        - Mapeou e funcionou na Toolbox
+        - Funcionou em jogo
+        - Falhou ao desligar ou reconectar
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Passos do teste e resultado observado
+      description: Informe a última etapa mostrada, se reconectou e quais comandos foram conferidos no jogo.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Relatório resumido e perfil AutoCompat, se disponível
+      description: Anexe o TXT exportado por Diagnostics. Para um perfil novo, compartilhe contribution.profile como TXT e informe como verificou os botões, eixos e solturas.

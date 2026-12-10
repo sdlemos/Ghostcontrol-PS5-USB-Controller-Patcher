@@ -122,6 +122,27 @@ static std::string classic_pair_text(std::string_view bluetooth)
     return {};
 }
 
+static std::string classic_pair_outcome_text(std::string_view bluetooth)
+{
+    const auto result = json_value(bluetooth, "classicPairOutcome");
+    const auto code = json_value(bluetooth, "classicPairHciCode");
+    std::string message;
+    if (result == "hid_ready") return "Canais de entrada abertos";
+    if (result == "auth_timeout" || (result == "authentication_failed" && code == "0x22"))
+        message = "Tempo de autenticação esgotado";
+    else if (result == "authentication_failed") message = "Falha na autenticação";
+    else if (result == "auth_link_lost") message = "Conexão caiu durante a autenticação";
+    else if (result == "encrypt_link_lost") message = "Conexão caiu durante a criptografia";
+    else if (result == "connect_timeout") message = "Tempo para conectar esgotado";
+    else if (result == "connection_failed") message = "O rádio não abriu a conexão";
+    else if (result == "hid_link_lost" || result == "setup_timeout")
+        message = "A conexão terminou antes de o controle ficar pronto";
+    else if (result == "radio_send_failed" || result == "radio_reply_failed")
+        message = "O rádio não confirmou o comando de pareamento";
+    if (!message.empty() && !code.empty() && code != "0x00") message += " (" + code + ")";
+    return message;
+}
+
 TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
                     const TaskRead &read)
 {
@@ -362,6 +383,13 @@ TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
             page.detail = "A lista é atualizada quando o serviço recebe entrada de um controle.";
         }
         task_button(page, catalog, "Choose controller", can_edit ? "Editar controle" : "Escolher controle");
+        const auto outcome = classic_pair_outcome_text(view.bluetooth_json);
+        if (wireless && !outcome.empty()) {
+            page.facts.push_back({"Última tentativa Classic", outcome});
+            if (sources.empty() && stage.empty() && !searching &&
+                json_value(view.bluetooth_json, "classicPairOutcome") != "hid_ready")
+                page.tone = TaskTone::warning;
+        }
         if (wireless && !searching) task_button(page, catalog, "Parear Bluetooth", "Parear Bluetooth");
         return page;
     }
@@ -470,6 +498,8 @@ TaskPage bluetooth_task(const Section &catalog, const ServiceSnapshot::View &vie
     page.detail = text(view.bluetooth_json, "reason");
     page.facts.push_back({"Paired", reading(catalog, read, LiveSource::paired_count)});
     page.facts.push_back({"Connected to Ghostcontrol", reading(catalog, read, LiveSource::connected_count)});
+    const auto outcome = classic_pair_outcome_text(view.bluetooth_json);
+    if (!outcome.empty()) page.facts.push_back({"Última tentativa Classic", outcome});
     unsigned long long seconds = 0;
     const bool saved_controls = json_raw_value(json_raw_value(view.status_json, "capabilities"),
                                                "bluetooth_saved_controls") == "true";

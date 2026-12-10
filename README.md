@@ -8,6 +8,10 @@
 
 # Ghostcontrol
 
+## Teste comunitário da Toolbox 2.4.0-beta.4
+
+O **Compatibility Lab** guia o mapeamento, o teste no PS5 e a troca de perfis portáteis USB HID e Bluetooth Classic HID. Consulte o [roteiro de teste, relatório de pareamento e envio de contribuições](docs/TESTE-COMUNITARIO.md). A versão estável publicada atualmente é a 2.3.0.
+
 ## Toolbox 2.3.0
 
 A Toolbox 2.3.0 do fork `sdlemos` mantém o título `PPSA62838`. Extraia essa pasta do ZIP para o diretório de aplicativos homebrew do console. O ZIP já inclui o serviço. Use o ELF avulso se preferir iniciar o mesmo serviço separadamente.

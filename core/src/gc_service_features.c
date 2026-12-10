@@ -2047,7 +2047,11 @@ static int export_support(const char *arg, char *out, size_t cap)
         .startup_tcp_error = vpad_startup_tcp_error(),
         .radio_open = bluetooth.diag.radio_open,
         .radio_open_failures = bluetooth.diag.open_failures,
-        .radio_transport_losses = bluetooth.diag.transport_losses
+        .radio_transport_losses = bluetooth.diag.transport_losses,
+        .classic_pair_outcome = bluetooth.diag.classic_pair_outcome,
+        .classic_pair_status = bluetooth.diag.classic_pair_status,
+        .classic_pair_attempts = bluetooth.diag.classic_pair_attempts,
+        .classic_ssp_error = bluetooth.diag.classic_ssp_error
     };
     char path[512];
     if (!feat_config || gc_support_report_write(gc_config_root(feat_config), slots, count,

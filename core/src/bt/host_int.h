@@ -233,6 +233,8 @@ typedef struct {
 typedef struct {
     int remote_pending, cancel_sent; /* controller operation, not enqueue completion */
     int create_status_pending;
+    unsigned pair_session;
+    int pair_result_recorded, ssp_io_reply_pending;
     int cancel_requested;
     long cancel_retry_at;
     int used;

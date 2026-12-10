@@ -4,7 +4,7 @@ O assistente está na aba **Compatibility Lab**. O ensaio portátil cobre USB HI
 
 ## Fluxo no console
 
-1. Conecte por USB ou selecione **Parear Bluetooth** no **Compatibility Lab**. No Joy-Con, segure SYNC junto ao trilho até os LEDs piscarem. Quando chegar a primeira entrada, use **Escolher USB ou Bluetooth**. Use outro controle para navegar durante o ensaio.
+1. Conecte por USB ou selecione **Parear Bluetooth** no **Compatibility Lab**. No Joy-Con, segure SYNC junto ao trilho até os LEDs piscarem. Quando chegar a primeira entrada, use **Escolher controle**. Use outro controle para navegar durante o ensaio.
 2. Selecione **Mapear controle**. Responda aos pedidos de botões e eixos. Pule o que o aparelho não possui.
 3. Selecione **Testar mapeamento** e depois **Testar próximo** até completar os itens. Um botão precisa aparecer no painel e voltar a soltar. Um analógico precisa chegar aos extremos e voltar ao neutro. A prévia usa relatórios novos da mesma conexão.
 4. Selecione **Testar no PS5**. A saída virtual existente precisa estar pronta, com usuário e slot válidos. Quando aparecer **Entrada virtual aceita**, verifique o comportamento em um jogo. Volte e selecione **Funcionou no jogo** quando tiver conferido o resultado.
@@ -22,7 +22,7 @@ O teste só abre quando transporte, VID/PID, interface, hash do descritor, ID e 
 O arquivo contém a identificação comercial fornecida, o formato público do
 descritor e as regras de entrada. A verificação no jogo é uma confirmação do
 participante. Inclua o firmware, o build do Ghostcontrol e o que testou ao
-compartilhar o arquivo voluntariamente com o mantenedor.
+compartilhar o arquivo voluntariamente com o mantenedor. Use o [roteiro de teste comunitário](TESTE-COMUNITARIO.md) para abrir um relato e validar o formato antes da revisão.
 
 O formato 1 é texto declarativo com cabeçalho fixo, até 4095 bytes.
 Os vínculos aceitos são `hid.button.*` e `hid.axis.*`, com coordenadas

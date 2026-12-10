@@ -35,11 +35,12 @@ auth_refused = extract_function(source, 'static void classic_auth_refused(')
 frame_dispatch = extract_function(source, 'void link_input(')
 disconnect = extract_function(source, 'static int send_link_disconnect(') + '\n' + extract_function(source, 'void link_disconnect(')
 diag = extract_function(source, 'void host_diag_get(')
+pair = extract_function(source, 'int host_pair(')
 lookup = (extract_function(source, 'link_t *link_by_addr(') + '\n' +
           extract_function(source, 'static link_t *link_by_handle('))
 cancel_call = extract_function(source, 'static void cancel_call_to(')
 create_status = '\n'.join(extract_function(source, name) for name in (
-    'static link_t *outgoing_classic(', 'static void hold_add(',
+    'static void classic_pair_result(', 'static link_t *outgoing_classic(', 'static void hold_add(',
     'static void report_existing_link(', 'static void classic_create_status('))
 late_completion = extract_function(source, 'if (l->cancel_requested && ev[2] == 0)')
 status = source.split('if (len >= 6 && le16(ev + 4) == OP_INQUIRY) {', 1)[1].split(
@@ -85,6 +86,7 @@ static void late_classic_completion(host_t *h, link_t *l, const unsigned char *e
     do { LATE_COMPLETION } while (0);
 }
 HOST_DIAG
+HOST_PAIR_BEGIN
 int slot_of(host_t *h, const link_t *l) { return (int)(l - h->links); }
 static host_origin captured_origin(host_t *h, const link_t *l) {
     (void)h; (void)l;
@@ -285,6 +287,21 @@ int main(void) {
     host_diag_get(&state.host, &diagnostics);
     assert(!diagnostics.classic_pair_stage[0]);
 
+    assert(host_pair(&state.host, 60));
+    *pending = (link_t){.used=1, .pairing=1, .connected=1,
+        .pair_session=state.pair_session};
+    classic_pair_result(&state.host, pending, "authentication_failed", 0x22);
+    classic_pair_result(&state.host, pending, "disconnected", 0x08);
+    host_diag_get(&state.host, &diagnostics);
+    assert(!strcmp(diagnostics.classic_pair_outcome, "authentication_failed"));
+    assert(diagnostics.classic_pair_status == 0x22);
+    assert(host_pair(&state.host, 60));
+    *pending = (link_t){.used=1, .pairing=1, .connected=1,
+        .pair_session=state.pair_session - 1};
+    classic_pair_result(&state.host, pending, "authentication_failed", 0x05);
+    host_diag_get(&state.host, &diagnostics);
+    assert(!diagnostics.classic_pair_outcome[0]);
+
     const pad_profile fake_profile = {.parse = parse_test_pad};
     state.qualified = 1;
     state.host.links[0] = (link_t){.used=1, .connected=1, .ready=1, .prof=&fake_profile};
@@ -308,7 +325,7 @@ int main(void) {
     assert(rmdir(work) == 0);
     return 0;
 }
-'''.replace('LAYOUT', layout).replace('FIND', find).replace('STORE', store).replace('FORGET', forget).replace('START', start).replace('SECURITY', security).replace('AUTH_REFUSED', auth_refused).replace('FRAME_DISPATCH', frame_dispatch).replace('LINK_CANCEL', disconnect).replace('LOOKUP', lookup).replace('CANCEL_CALL', cancel_call).replace('CREATE_STATUS', create_status).replace('LATE_COMPLETION', late_completion).replace('HOST_DIAG', diag).replace('STATUS', status)
+'''.replace('LAYOUT', layout).replace('FIND', find).replace('STORE', store).replace('FORGET', forget).replace('START', start).replace('SECURITY', security).replace('AUTH_REFUSED', auth_refused).replace('FRAME_DISPATCH', frame_dispatch).replace('LINK_CANCEL', disconnect).replace('LOOKUP', lookup).replace('CANCEL_CALL', cancel_call).replace('CREATE_STATUS', create_status).replace('LATE_COMPLETION', late_completion).replace('HOST_DIAG', diag).replace('HOST_PAIR_BEGIN', pair).replace('STATUS', status)
 
 with tempfile.TemporaryDirectory(prefix='ghostcontrol-tests-') as directory:
     work = Path(directory)

@@ -80,6 +80,8 @@ typedef struct {
 typedef struct {
     int  radio_open;           /* a host is open on the transport right now */
     char classic_pair_stage[24];
+    char classic_pair_outcome[32];
+    unsigned classic_pair_status, classic_pair_attempts, classic_ssp_error;
     int  measured;             /* counters below come from an opened radio
                                 * (the current one, or the last one if closed) */
     int  have_usb;             /* USB device descriptor was read */

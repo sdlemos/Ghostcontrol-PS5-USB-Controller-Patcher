@@ -122,14 +122,19 @@ int gc_bluetooth_format_status(const GcBtStatus *status, char *response,
     size_t left = response_size;
     char reason[256];
     json_escape(status->reason, reason, sizeof(reason));
-    char classic_stage[48];
+    char classic_stage[48], classic_outcome[72];
+    json_escape(status->diag.classic_pair_outcome, classic_outcome, sizeof classic_outcome);
     json_escape(status->diag.radio_open ? status->diag.classic_pair_stage : "",
                 classic_stage, sizeof classic_stage);
 
     if (append(&cursor, &left,
                "{\"ok\":true,\"version\":\"%s\",\"bluetooth\":\"%s\","
-               "\"reason\":\"%s\",\"pairing\":%d,\"classicPairStage\":\"%s\",\"paired\":[",
-               status->version, status->state, reason, status->pairing, classic_stage) != 0)
+               "\"reason\":\"%s\",\"pairing\":%d,\"classicPairStage\":\"%s\","
+               "\"classicPairOutcome\":\"%s\",\"classicPairHciCode\":\"0x%02x\","
+               "\"classicPairAttempts\":%u,\"classicPairSspCode\":\"0x%02x\",\"paired\":[",
+               status->version, status->state, reason, status->pairing, classic_stage,
+               classic_outcome, status->diag.classic_pair_status, status->diag.classic_pair_attempts,
+               status->diag.classic_ssp_error) != 0)
         return -1;
 
     for (int i = 0; i < status->paired_count; ++i) {

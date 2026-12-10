@@ -15,6 +15,8 @@ typedef struct {
     const char *version, *revision;
     int startup_tcp_error, radio_open;
     unsigned radio_open_failures, radio_transport_losses;
+    const char *classic_pair_outcome;
+    unsigned classic_pair_status, classic_pair_attempts, classic_ssp_error;
 } GcSupportSystem;
 
 int gc_support_report_write(const char *root, const GcSupportSlot *slots, size_t count,

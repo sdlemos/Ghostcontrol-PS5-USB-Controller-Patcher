@@ -21,6 +21,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libjson-c-dev
       - name: Run host regression suite
         run: bash run_host_tests.sh
+      - name: Check Toolbox labels and setup workflow
+        run: make -C ui test-public
 
   tooling:
     name: Tooling checks

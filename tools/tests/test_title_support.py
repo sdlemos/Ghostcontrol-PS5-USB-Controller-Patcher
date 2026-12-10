@@ -33,7 +33,9 @@ int main(int argc, char **argv)
     const GcSupportSlot slot = {.slot=1,.transport=GC_SUPPORT_BT,.vid=0x054c,.pid=0x05c4,
         .decoded=1,.ready=1,.stage="ready",.first_failure="test_reason",.code=4};
     const GcSupportSystem system = {.version="2.3.0",.revision="abc123",
-        .startup_tcp_error=61,.radio_open=0,.radio_open_failures=2,.radio_transport_losses=1};
+        .startup_tcp_error=61,.radio_open=0,.radio_open_failures=2,.radio_transport_losses=1,
+        .classic_pair_outcome="authentication_failed",.classic_pair_status=0x22,
+        .classic_pair_attempts=2,.classic_ssp_error=0x22};
     char path[512], line[2048];
     assert(gc_support_report_write(argv[1], &slot, 1, &system, path, sizeof path) == 0);
     struct stat file;
@@ -46,6 +48,8 @@ int main(int argc, char **argv)
     assert(strstr(line, "2.3.0") && strstr(line, "054c:05c4") && strstr(line, "test_reason"));
     assert(strstr(line, "revision abc123") && strstr(line, "TCP 3232 at startup: failed"));
     assert(strstr(line, "open failures=2") && strstr(line, "transport losses=1"));
+    assert(strstr(line, "Classic pairing: authentication_failed") &&
+           strstr(line, "attempts=2; HCI code=0x22; last SSP error=0x22"));
     assert(!strstr(line, "MAC") && !strstr(line, "key="));
     snprintf(path, sizeof path, "%s/title-output-pause.txt", argv[1]);
     stream = fopen(path, "w");
