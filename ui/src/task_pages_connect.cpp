@@ -356,6 +356,8 @@ TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
             page.detail = "Para um controle sem fio, use Parear Bluetooth. Se já pareou, pressione um botão.";
         } else if (!sources.empty()) {
             page.detail = "Selecione o controle para mapear ou editar os comandos.";
+            if (searching || !stage.empty())
+                page.facts.push_back({"Pareamento Bluetooth", stage.empty() ? "Buscando controle" : stage});
         } else if (page.detail.empty()) {
             page.detail = "A lista é atualizada quando o serviço recebe entrada de um controle.";
         }

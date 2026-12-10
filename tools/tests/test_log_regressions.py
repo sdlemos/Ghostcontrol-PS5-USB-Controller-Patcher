@@ -35,6 +35,10 @@ auth_refused = extract_function(source, 'static void classic_auth_refused(')
 frame_dispatch = extract_function(source, 'void link_input(')
 disconnect = extract_function(source, 'static int send_link_disconnect(') + '\n' + extract_function(source, 'void link_disconnect(')
 diag = extract_function(source, 'void host_diag_get(')
+lookup = (extract_function(source, 'link_t *link_by_addr(') + '\n' +
+          extract_function(source, 'static link_t *link_by_handle('))
+cancel_call = extract_function(source, 'static void cancel_call_to(')
+late_completion = extract_function(source, 'if (l->cancel_requested && ev[2] == 0)')
 status = source.split('if (len >= 6 && le16(ev + 4) == OP_INQUIRY) {', 1)[1].split(
     '\n        /* A refused Inquiry Cancel', 1)[0]
 
@@ -71,6 +75,11 @@ void link_free(host_t *h, link_t *l) {
     memset(l, 0, sizeof *l);
 }
 LINK_CANCEL
+LOOKUP
+CANCEL_CALL
+static void late_classic_completion(host_t *h, link_t *l, const unsigned char *ev) {
+    do { LATE_COMPLETION } while (0);
+}
 HOST_DIAG
 int slot_of(host_t *h, const link_t *l) { return (int)(l - h->links); }
 static host_origin captured_origin(host_t *h, const link_t *l) {
@@ -199,6 +208,14 @@ int main(void) {
     assert(!classic_security_step(&state.host, &exchanging, 2000) && sends == 3);
     exchanging.auth_peer_seen = 1;
     assert(!classic_security_step(&state.host, &exchanging, 7000) && sends == 3);
+    link_t key_wait = {.used=1, .connected=1, .pairing=1, .t_conn=2000, .handle=13};
+    assert(!classic_security_step(&state.host, &key_wait, 2000) && sends == 4);
+    key_wait.auth_key_reply_pending = 1;
+    assert(!classic_security_step(&state.host, &key_wait, 7000) && sends == 4);
+    key_wait.auth_key_reply_pending = 0;
+    key_wait.auth_sent_at = 7001;
+    assert(!classic_security_step(&state.host, &key_wait, 10000) && sends == 4);
+    assert(!classic_security_step(&state.host, &key_wait, 10001) && sends == 5);
     sends = 0;
 
     link_t saved_ds4 = {.used=1, .connected=1, .fast_security=1, .t_conn=2000, .handle=7};
@@ -222,10 +239,18 @@ int main(void) {
     assert(state.host.links[2].auth_sent && state.host.links[3].enc_sent);
 
     link_t *pending = &state.host.links[0];
-    *pending = (link_t){.used=1, .pairing=1, .remote_pending=1};
+    *pending = (link_t){.used=1, .pairing=1, .remote_pending=2, .addr={0x45}};
     clock_ms = 3000; sends = 0; fake_send_ok = 0;
-    link_disconnect(&state.host, pending, "no connection");
+    cancel_call_to(&state.host, pending->addr);
+    assert(!sends && !pending->cancel_requested);
+    pending->remote_pending = 1;
+    pending->le = 1;
+    cancel_call_to(&state.host, pending->addr);
+    assert(!sends && !pending->cancel_requested);
+    pending->le = 0;
+    cancel_call_to(&state.host, pending->addr);
     assert(sends == 1 && last_op == OP_CREATE_CONNECTION_CANCEL && !pending->cancel_sent);
+    assert(pending->cancel_requested);
     link_disconnect(&state.host, pending, "no connection");
     assert(sends == 1 && frees == 0 && pending->used);
     clock_ms = 3500; fake_send_ok = 1;
@@ -234,6 +259,13 @@ int main(void) {
     host_diag diagnostics;
     host_diag_get(&state.host, &diagnostics);
     assert(!strcmp(diagnostics.classic_pair_stage, "ending"));
+    unsigned char completion[13] = {0x03, 11, 0, 0x46};
+    late_classic_completion(&state.host, pending, completion);
+    assert(sends == 2 && !pending->connected && pending->remote_pending == 1);
+    completion[11] = 1;
+    late_classic_completion(&state.host, pending, completion);
+    assert(sends == 3 && last_op == OP_DISCONNECT && pending->connected && pending->disconnecting);
+    assert(pending->handle == 0x46 && pending->cancel_requested && !pending->remote_pending);
     *pending = (link_t){.used=1, .pairing=1, .connected=1};
     host_diag_get(&state.host, &diagnostics);
     assert(!strcmp(diagnostics.classic_pair_stage, "authenticating"));
@@ -264,7 +296,7 @@ int main(void) {
     assert(rmdir(work) == 0);
     return 0;
 }
-'''.replace('LAYOUT', layout).replace('FIND', find).replace('STORE', store).replace('FORGET', forget).replace('START', start).replace('SECURITY', security).replace('AUTH_REFUSED', auth_refused).replace('FRAME_DISPATCH', frame_dispatch).replace('LINK_CANCEL', disconnect).replace('HOST_DIAG', diag).replace('STATUS', status)
+'''.replace('LAYOUT', layout).replace('FIND', find).replace('STORE', store).replace('FORGET', forget).replace('START', start).replace('SECURITY', security).replace('AUTH_REFUSED', auth_refused).replace('FRAME_DISPATCH', frame_dispatch).replace('LINK_CANCEL', disconnect).replace('LOOKUP', lookup).replace('CANCEL_CALL', cancel_call).replace('LATE_COMPLETION', late_completion).replace('HOST_DIAG', diag).replace('STATUS', status)
 
 with tempfile.TemporaryDirectory(prefix='ghostcontrol-tests-') as directory:
     work = Path(directory)

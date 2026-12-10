@@ -218,8 +218,11 @@ void link_disconnect(host_t *h, link_t *l, const char *why)
             if (!l->cancel_sent && l->le) {
                 l->cancel_sent = 1;
                 send_cmd(h, 0x200E, NULL, 0);
-            } else if (!l->cancel_sent && l->remote_pending == 1 && now_ms() >= l->cancel_retry_at) {
-                l->cancel_retry_at = now_ms() + T_SECURITY_RETRY;
+            } else if (!l->le && l->remote_pending == 1) {
+                l->cancel_requested = 1;
+                const long now = now_ms();
+                if (l->cancel_sent || now < l->cancel_retry_at) return;
+                l->cancel_retry_at = now + T_SECURITY_RETRY;
                 if (send_cmd(h, OP_CREATE_CONNECTION_CANCEL, l->addr, 6)) {
                     l->cancel_sent = 1;
                     log_line("pad %s: Classic connection cancel sent (%s)", addr_str(l->addr), why);
@@ -234,6 +237,11 @@ void link_disconnect(host_t *h, link_t *l, const char *why)
         return;
     }
     if (l->disconnecting) return;
+    if (l->cancel_requested) {
+        const long now = now_ms();
+        if (now < l->cancel_retry_at) return;
+        l->cancel_retry_at = now + T_SECURITY_RETRY;
+    }
     log_line("pad %s: disconnecting (%s)", addr_str(l->addr), why);
     if (send_link_disconnect(h, l)) l->disconnecting = 1;
 }
@@ -1234,7 +1242,7 @@ static void on_acl(host_t *h, const unsigned char *pkt, int len)
     dlen = (int)le16(pkt + 2);
     l = link_by_handle(h, hdr);
     if (!l) { h->acl_stale++; return; }             /* not one of our links */
-    if (l->forgotten) return;
+    if (l->forgotten || l->cancel_requested) return;
     if (4 + dlen > len) { h->acl_malformed++; return; }   /* cut short */
 
     if (pb == 1) {                      /* continuation */
@@ -1371,10 +1379,8 @@ static void cancel_call_to(host_t *h, const unsigned char *addr)
 {
     link_t *l = link_by_addr(h, addr);
 
-    if (!l || l->connected || !l->remote_pending || l->cancel_sent) return;
-    l->cancel_sent = 1;
-    send_cmd(h, OP_CREATE_CONNECTION_CANCEL, addr, 6);
-    log_line("pad %s: the pending call is cancelled: it is a DualSense", addr_str(addr));
+    if (!l || l->connected || l->le || l->remote_pending != 1) return;
+    link_disconnect(h, l, "excluded controller");
 }
 
 static void pair_with(host_t *h, const unsigned char *rec)
@@ -1520,7 +1526,8 @@ static void classic_auth_refused(host_t *h, unsigned status)
     link_t *candidate = NULL;
     for (int i = 0; i < HOST_MAX_PADS; ++i) {
         link_t *l = &h->links[i];
-        if (!l->used || !l->connected || l->le || l->disconnecting || !l->auth_sent || l->auth_ok)
+        if (!l->used || !l->connected || l->le || l->disconnecting || l->cancel_requested ||
+            !l->auth_sent || l->auth_ok)
             continue;
         /* No handle came with Command Status. Do not reset a sibling when
          * multiple owned links await authentication. */
@@ -1528,6 +1535,10 @@ static void classic_auth_refused(host_t *h, unsigned status)
         candidate = l;
     }
     if (!candidate) return;
+    if (candidate->auth_quiet_retry) {
+        log_line("pad %s: authentication retry refused (status %#04x)", addr_str(candidate->addr), status);
+        return;
+    }
     candidate->auth_sent = 0;
     candidate->security_retry_at = now_ms() + T_SECURITY_RETRY;
     log_line("pad %s: authentication request refused (status %#04x), waiting to retry",
@@ -1613,8 +1624,20 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
 
     case 0x03:  /* Connection Complete: status, handle, addr, type, enc */
         if (len < 13 || !(l = link_by_addr(h, ev + 5)) || l->connected) break;
+        if (l->cancel_requested && ev[2] == 0) {
+            /* Retain the owner after Cancel until its own Classic ACL completes. */
+            const unsigned handle = le16(ev + 3);
+            if (l->le || l->remote_pending != 1 || ev[11] != 1 ||
+                handle > 0x0EFF || link_by_handle(h, handle)) break;
+            l->remote_pending = 0;
+            l->connected = 1;
+            l->handle = handle;
+            l->cancel_retry_at = 0;
+            link_disconnect(h, l, "connection completed after cancel requested");
+            break;
+        }
         if (ev[2] != 0) {
-            if (ev[2] == 0x0B) {
+            if (ev[2] == 0x0B && !l->cancel_requested) {
                 unsigned named = le16(ev + 3) & 0x0FFF;
                 hold_add(h, l->addr);
                 if (named) close_named_existing_link(h, l, named);
@@ -1729,6 +1752,14 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
             log_line("pad %s: Classic connection cancel status %#04x",
                      addr_str(l->addr), ev[5]);
         }
+        if (len >= 12 && le16(ev + 3) == OP_LINK_KEY_NEG_REPLY &&
+            (l = link_by_addr(h, ev + 6)) && !l->le && l->auth_key_reply_pending) {
+            if (ev[5] == 0) {
+                l->auth_key_reply_pending = 0;
+                l->auth_sent_at = now_ms();
+            }
+            log_line("pad %s: negative link key reply status %#04x", addr_str(l->addr), ev[5]);
+        }
         if (!h->closing) le_on_cmd_complete(h, le16(ev + 3), ev + 5, len - 5);
         break;
 
@@ -1803,7 +1834,7 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x16:  /* PIN Code Request: legacy pairing */
-        if (len < 8 || !(l = link_by_addr(h, ev + 2))) break;
+        if (len < 8 || !(l = link_by_addr(h, ev + 2)) || l->cancel_requested) break;
         l->auth_peer_seen = 1;
         memset(p, 0, sizeof p);
         memcpy(p, ev + 2, 6);
@@ -1823,24 +1854,25 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         send_cmd(h, OP_PIN_CODE_REPLY, p, 23);
         break;
 
-    case 0x17:  /* Link Key Request */
-        if (len < 8 || !(l = link_by_addr(h, ev + 2))) break;
-        l->auth_peer_seen = 1;
-        log_line("pad %s: link key requested by controller", addr_str(l->addr));
+    case 0x17:  /* Link Key Request from the local radio */
+        if (len < 8 || !(l = link_by_addr(h, ev + 2)) || l->cancel_requested) break;
+        log_line("pad %s: local radio requested a link key", addr_str(l->addr));
         {
             db_rec *r = db_find(h, ev + 2);
             if (r) {
+                l->auth_peer_seen = 1;
                 memcpy(p, ev + 2, 6);
                 memcpy(p + 6, r->key, 16);
                 send_cmd(h, OP_LINK_KEY_REPLY, p, 22);
             } else {
+                l->auth_key_reply_pending = 1;
                 send_cmd(h, OP_LINK_KEY_NEG_REPLY, ev + 2, 6);
             }
         }
         break;
 
     case 0x18:  /* Link Key Notification: addr, key, type */
-        if (len < 25 || !(l = link_by_addr(h, ev + 2)) || l->forgotten) break;
+        if (len < 25 || !(l = link_by_addr(h, ev + 2)) || l->forgotten || l->cancel_requested) break;
         l->auth_peer_seen = 1;
         {
             db_rec *r = db_put(h, ev + 2);
@@ -1853,7 +1885,7 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x31:  /* IO Capability Request */
-        if (len < 8 || !(l = link_by_addr(h, ev + 2))) break;
+        if (len < 8 || !(l = link_by_addr(h, ev + 2)) || l->cancel_requested) break;
         l->auth_peer_seen = 1;
         log_line("pad %s: SSP capability requested", addr_str(l->addr));
         memcpy(p, ev + 2, 6);
@@ -1869,7 +1901,7 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x33:  /* User Confirmation Request */
-        if (len < 8 || !(l = link_by_addr(h, ev + 2))) break;
+        if (len < 8 || !(l = link_by_addr(h, ev + 2)) || l->cancel_requested) break;
         l->auth_peer_seen = 1;
         send_cmd(h, OP_USER_CONFIRM_REPLY, ev + 2, 6);
         break;
@@ -1899,8 +1931,9 @@ static int classic_security_step(host_t *h, link_t *l, long now)
     /* A USB write is not progress from this peer. For an outgoing pairing,
      * give a quiet link one further request within the original deadline.
      * Leave a live exchange or a saved-controller reconnect alone. */
-    if (auth && l->pairing && l->auth_sent && !l->auth_peer_seen &&
-        !l->auth_quiet_retry && now - l->auth_sent_at >= T_AUTH_NO_PROGRESS) {
+    if (auth && l->pairing && !l->ready && l->auth_sent && !l->auth_peer_seen &&
+        !l->auth_key_reply_pending && !l->auth_quiet_retry &&
+        now - l->auth_sent_at >= T_AUTH_NO_PROGRESS) {
         l->auth_quiet_retry = 1;
         l->auth_sent = 0;
         log_line("pad %s: authentication showed no peer progress; retrying once", addr_str(l->addr));
@@ -1929,7 +1962,10 @@ static int classic_security_step(host_t *h, link_t *l, long now)
 
 static void link_step(host_t *h, link_t *l, long now)
 {
-
+    if (l->cancel_requested) {
+        link_disconnect(h, l, "cancel requested");
+        return;
+    }
     if (l->forgotten) {
         if (now >= l->forget_retry_at) {
             l->forget_retry_at = now + T_DISCONNECT_WAIT;
@@ -2239,7 +2275,7 @@ void host_diag_get(const host_t *h, host_diag *out)
     for (int i = 0; i < HOST_MAX_PADS; ++i) {
         const link_t *l = &h->links[i];
         if (!l->used || !l->pairing || l->le || l->ready) continue;
-        const char *stage = l->cancel_sent || l->disconnecting ? "ending" :
+        const char *stage = l->cancel_requested || l->disconnecting ? "ending" :
             !l->connected ? "connecting" : !l->auth_ok ? "authenticating" :
             !l->enc_on ? "encrypting" : !l->prof ? "identifying" : "opening_hid";
         snprintf(out->classic_pair_stage, sizeof out->classic_pair_stage, "%s", stage);

@@ -232,6 +232,7 @@ typedef struct {
 
 typedef struct {
     int remote_pending, cancel_sent; /* controller operation, not enqueue completion */
+    int cancel_requested;
     long cancel_retry_at;
     int used;
     unsigned char addr[6];
@@ -246,7 +247,7 @@ typedef struct {
     long t_auth_ok, t_secure, security_retry_at;
     int fast_security;
     long auth_sent_at;
-    int auth_peer_seen, auth_quiet_retry;
+    int auth_peer_seen, auth_quiet_retry, auth_key_reply_pending;
 
     int ids_known;
     uint16_t vid, pid;
