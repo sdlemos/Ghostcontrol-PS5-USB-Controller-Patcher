@@ -215,11 +215,17 @@ void link_disconnect(host_t *h, link_t *l, const char *why)
 {
     if (!l->connected) {
         if (l->remote_pending) {
-            if (!l->cancel_sent) {
+            if (!l->cancel_sent && l->le) {
                 l->cancel_sent = 1;
-                if (l->le) send_cmd(h, 0x200E, NULL, 0);
-                else if (l->remote_pending == 1)
-                    send_cmd(h, OP_CREATE_CONNECTION_CANCEL, l->addr, 6);
+                send_cmd(h, 0x200E, NULL, 0);
+            } else if (!l->cancel_sent && l->remote_pending == 1 && now_ms() >= l->cancel_retry_at) {
+                l->cancel_retry_at = now_ms() + T_SECURITY_RETRY;
+                if (send_cmd(h, OP_CREATE_CONNECTION_CANCEL, l->addr, 6)) {
+                    l->cancel_sent = 1;
+                    log_line("pad %s: Classic connection cancel sent (%s)", addr_str(l->addr), why);
+                } else if (!h->dead) {
+                    log_line("pad %s: could not send Classic connection cancel", addr_str(l->addr));
+                }
             }
             return; /* Only a terminal controller event retires this owner. */
         }
@@ -1407,7 +1413,11 @@ static void pair_with(host_t *h, const unsigned char *rec)
     put16(p + 10, le16(rec + 11) | 0x8000);   /* clock offset, valid */
     p[12] = 1;                          /* allow role switch */
     l->remote_pending = 1;
-    send_cmd(h, OP_CREATE_CONNECTION, p, 13);
+    if (!send_cmd(h, OP_CREATE_CONNECTION, p, 13)) {
+        if (!h->dead) link_free(h, l);
+        log_line("pad %s: could not send Classic connection request", addr_str(rec));
+        return;
+    }
     log_line("pad %s: connecting to pair", addr_str(rec));
 }
 
@@ -1469,7 +1479,11 @@ static void on_found(host_t *h, const unsigned char *rec, const unsigned char *e
     pair_with(h, rec);
     {
         link_t *nl = link_by_addr(h, rec);
-        if (nl) eir_name(eir, eir_len, nl->name, (int)sizeof nl->name);
+        if (nl) {
+            eir_name(eir, eir_len, nl->name, (int)sizeof nl->name);
+            if (!strcmp(nl->name, "Joy-Con (L)") || !strcmp(nl->name, "Joy-Con (R)"))
+                log_line("pad %s: inquiry name %s", addr_str(rec), nl->name);
+        }
     }
 }
 
@@ -1707,6 +1721,14 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
                 }
             }
         }
+        if (len >= 12 && le16(ev + 3) == OP_CREATE_CONNECTION_CANCEL &&
+            (l = link_by_addr(h, ev + 6)) && !l->le && !l->connected &&
+            l->remote_pending == 1 && l->cancel_sent) {
+            /* The addressed Command Complete acknowledges the cancel.
+             * Keep the owner until its Connection Complete arrives. */
+            log_line("pad %s: Classic connection cancel status %#04x",
+                     addr_str(l->addr), ev[5]);
+        }
         if (!h->closing) le_on_cmd_complete(h, le16(ev + 3), ev + 5, len - 5);
         break;
 
@@ -1782,6 +1804,7 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
 
     case 0x16:  /* PIN Code Request: legacy pairing */
         if (len < 8 || !(l = link_by_addr(h, ev + 2))) break;
+        l->auth_peer_seen = 1;
         memset(p, 0, sizeof p);
         memcpy(p, ev + 2, 6);
         /* Nintendo's Wii pads paired with their Sync button take the host's
@@ -1801,7 +1824,9 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x17:  /* Link Key Request */
-        if (len < 8 || !link_by_addr(h, ev + 2)) break;
+        if (len < 8 || !(l = link_by_addr(h, ev + 2))) break;
+        l->auth_peer_seen = 1;
+        log_line("pad %s: link key requested by controller", addr_str(l->addr));
         {
             db_rec *r = db_find(h, ev + 2);
             if (r) {
@@ -1816,6 +1841,7 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
 
     case 0x18:  /* Link Key Notification: addr, key, type */
         if (len < 25 || !(l = link_by_addr(h, ev + 2)) || l->forgotten) break;
+        l->auth_peer_seen = 1;
         {
             db_rec *r = db_put(h, ev + 2);
             memcpy(r->key, ev + 8, 16);
@@ -1827,7 +1853,9 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x31:  /* IO Capability Request */
-        if (len < 8 || !link_by_addr(h, ev + 2)) break;
+        if (len < 8 || !(l = link_by_addr(h, ev + 2))) break;
+        l->auth_peer_seen = 1;
+        log_line("pad %s: SSP capability requested", addr_str(l->addr));
         memcpy(p, ev + 2, 6);
         p[6] = 0x03;                    /* NoInputNoOutput */
         p[7] = 0x00;                    /* no OOB data */
@@ -1835,9 +1863,21 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         send_cmd(h, OP_IO_CAP_REPLY, p, 9);
         break;
 
+    case 0x32:  /* IO Capability Response */
+        if (len < 11 || !(l = link_by_addr(h, ev + 2))) break;
+        l->auth_peer_seen = 1;
+        break;
+
     case 0x33:  /* User Confirmation Request */
-        if (len < 8 || !link_by_addr(h, ev + 2)) break;
+        if (len < 8 || !(l = link_by_addr(h, ev + 2))) break;
+        l->auth_peer_seen = 1;
         send_cmd(h, OP_USER_CONFIRM_REPLY, ev + 2, 6);
+        break;
+
+    case 0x36:  /* Simple Pairing Complete, status and peer address */
+        if (len < 9 || !(l = link_by_addr(h, ev + 3))) break;
+        l->auth_peer_seen = 1;
+        log_line("pad %s: SSP completed with status %#04x", addr_str(l->addr), ev[2]);
         break;
 
     default:
@@ -1856,6 +1896,15 @@ static int classic_security_step(host_t *h, link_t *l, long now)
     if (now < l->security_retry_at) return 0;
 
     const int auth = !l->auth_ok;
+    /* A USB write is not progress from this peer. For an outgoing pairing,
+     * give a quiet link one further request within the original deadline.
+     * Leave a live exchange or a saved-controller reconnect alone. */
+    if (auth && l->pairing && l->auth_sent && !l->auth_peer_seen &&
+        !l->auth_quiet_retry && now - l->auth_sent_at >= T_AUTH_NO_PROGRESS) {
+        l->auth_quiet_retry = 1;
+        l->auth_sent = 0;
+        log_line("pad %s: authentication showed no peer progress; retrying once", addr_str(l->addr));
+    }
     int *sent = auth ? &l->auth_sent : &l->enc_sent;
     const long since = auth ? l->t_conn : l->t_auth_ok;
     const long wait = l->pairing || l->fast_security ? 0 :
@@ -1867,6 +1916,9 @@ static int classic_security_step(host_t *h, link_t *l, long now)
     data[2] = 1;
     if (send_cmd(h, auth ? OP_AUTH_REQUESTED : OP_SET_ENCRYPTION, data, auth ? 2 : 3)) {
         *sent = 1;
+        if (auth) l->auth_sent_at = now;
+        log_line("pad %s: %s command sent to radio", addr_str(l->addr),
+                 auth ? "authentication" : "encryption");
     } else if (!h->dead) {
         l->security_retry_at = now + T_SECURITY_RETRY;
         log_line("pad %s: could not send %s request; waiting to retry",
@@ -2184,6 +2236,15 @@ void host_diag_get(const host_t *h, host_diag *out)
     out->probes_sent = h->probes_sent;
     out->reset_attempts = h->reset_attempts;
     out->last_rx_ms = h->heard_ms;
+    for (int i = 0; i < HOST_MAX_PADS; ++i) {
+        const link_t *l = &h->links[i];
+        if (!l->used || !l->pairing || l->le || l->ready) continue;
+        const char *stage = l->cancel_sent || l->disconnecting ? "ending" :
+            !l->connected ? "connecting" : !l->auth_ok ? "authenticating" :
+            !l->enc_on ? "encrypting" : !l->prof ? "identifying" : "opening_hid";
+        snprintf(out->classic_pair_stage, sizeof out->classic_pair_stage, "%s", stage);
+        break;
+    }
 }
 
 int host_transport_lost(const host_t *h) { return h->dead; }

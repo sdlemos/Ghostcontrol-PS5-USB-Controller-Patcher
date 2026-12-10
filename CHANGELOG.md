@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.0-beta.3 · Diagnóstico de pareamento
+
+- A aba Compatibility Lab mostra a etapa atual do pareamento Classic e explica quando o controle pode ser selecionado para mapear.
+- Um enlace novo com autenticação silenciosa pode repetir a solicitação uma vez. O serviço preserva a negociação que já apresentou atividade e registra separadamente a confirmação vinda do rádio.
+- Solicitações de conexão que não chegaram a ser enviadas deixam de ocupar o slot. O cancelamento pode ser reenviado quando a escrita local falha e mantém o enlace sob observação até o evento terminal.
+
 ## 2.4.0-beta.2 · AutoCompat Bluetooth
 
 - O Compatibility Lab oferece pareamento pela própria aba e mapeamento portátil USB HID ou Bluetooth Classic HID genérico, com seleção pelo transporte e pelo descritor.

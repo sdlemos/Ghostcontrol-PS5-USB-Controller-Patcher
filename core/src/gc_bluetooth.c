@@ -122,11 +122,14 @@ int gc_bluetooth_format_status(const GcBtStatus *status, char *response,
     size_t left = response_size;
     char reason[256];
     json_escape(status->reason, reason, sizeof(reason));
+    char classic_stage[48];
+    json_escape(status->diag.radio_open ? status->diag.classic_pair_stage : "",
+                classic_stage, sizeof classic_stage);
 
     if (append(&cursor, &left,
                "{\"ok\":true,\"version\":\"%s\",\"bluetooth\":\"%s\","
-               "\"reason\":\"%s\",\"pairing\":%d,\"paired\":[",
-               status->version, status->state, reason, status->pairing) != 0)
+               "\"reason\":\"%s\",\"pairing\":%d,\"classicPairStage\":\"%s\",\"paired\":[",
+               status->version, status->state, reason, status->pairing, classic_stage) != 0)
         return -1;
 
     for (int i = 0; i < status->paired_count; ++i) {

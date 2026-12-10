@@ -1013,6 +1013,8 @@ void ServiceSnapshot::run_command(const Command &command, std::string &reply)
     push_toast(command_result(command.name, command.argument, reached, response));
     if (acknowledged && (command.name.starts_with("CALIBRATION_") || command.name.starts_with("SETUP_AUTO_")))
         fetch_endpoint("SETUP_STATUS", reply);
+    if (acknowledged && (command.name == "BLUETOOTH_PAIR" || command.name == "BLUETOOTH_RETRY"))
+        fetch_endpoint("BLUETOOTH_STATUS", reply);
 }
 
 void ServiceSnapshot::run_setup_begin(const Command &command, std::string &reply)

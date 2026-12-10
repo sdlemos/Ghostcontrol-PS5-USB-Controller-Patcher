@@ -2052,8 +2052,16 @@ void ToolboxUi::update(const hui::InputFrame &input, float dt, hui::ui::Feedback
             service.link != ServiceSnapshot::Link::up || !service_->last_reply("STATUS").valid ||
             !row_capability_supported(*selected, service) || !picker_fresh(*selected) ||
             json_raw_value(json_raw_value(service.status_json, "capabilities"), "device_inventory") != "true" ||
-            !ServiceSnapshot::parse_setup_sources(fetch.body, sources) || sources.empty()) {
-            show_toast("Nenhum controle pronto. Conecte por USB ou pareie por Bluetooth e pressione um botão."); return;
+            !ServiceSnapshot::parse_setup_sources(fetch.body, sources)) {
+            show_toast("Não foi possível confirmar a lista de controles. Tente novamente."); return;
+        }
+        if (sources.empty()) {
+            const auto pair_stage = json_value(service.bluetooth_json, "classicPairStage");
+            if (!pair_stage.empty())
+                show_toast("Conexão Bluetooth em andamento. Veja a etapa na aba Bluetooth.");
+            else
+                show_toast("Nenhum controle enviou entrada. Pareie o controle ou pressione um botão.");
+            return;
         }
         OverlayRequest request;
         request.kind = OverlayKind::picker; request.title = selected->label;

@@ -79,6 +79,7 @@ typedef struct {
  * No pairing secret or radio address is ever included. */
 typedef struct {
     int  radio_open;           /* a host is open on the transport right now */
+    char classic_pair_stage[24];
     int  measured;             /* counters below come from an opened radio
                                 * (the current one, or the last one if closed) */
     int  have_usb;             /* USB device descriptor was read */

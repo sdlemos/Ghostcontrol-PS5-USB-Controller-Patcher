@@ -110,6 +110,18 @@ TaskPage controllers_task(const Section &catalog, const ServiceSnapshot::View &v
     return page;
 }
 
+static std::string classic_pair_text(std::string_view bluetooth)
+{
+    const auto stage = json_value(bluetooth, "classicPairStage");
+    if (stage == "connecting") return "Abrindo conexão Bluetooth";
+    if (stage == "authenticating") return "Aguardando autenticação";
+    if (stage == "encrypting") return "Ativando criptografia";
+    if (stage == "identifying") return "Identificando controle";
+    if (stage == "opening_hid") return "Abrindo canais de entrada";
+    if (stage == "ending") return "Encerrando tentativa anterior";
+    return {};
+}
+
 TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
                     const TaskRead &read)
 {
@@ -327,22 +339,28 @@ TaskPage setup_task(const Section &catalog, const ServiceSnapshot::View &view,
         if (ServiceSnapshot::parse_setup_sources(view.devices_json, sources)) {
             for (const auto &source : sources) if (source.edits_existing) can_edit = true;
         }
-        page.title = can_edit ? "Edit your controller" : "Set up your controller";
-        page.status = can_edit ? "Choose a controller to edit" : "Choose a controller to begin";
+        page.title = can_edit ? "Editar controle" : "Configurar controle";
+        page.status = !sources.empty() ? "Controle pronto para selecionar" : "Aguardando controle";
         const auto detected = reading(catalog, read, LiveSource::devices_summary);
         if (detected != "-" && detected != "Not reported" && !detected.empty())
             page.facts.push_back({"Detected devices", detected});
-        if (page.detail.empty())
-            page.detail = can_edit
-                ? "A plugged controller already has a profile. Choose it to edit that profile."
-                : "Connect a controller by USB or Bluetooth, then choose it to start setup.";
-        task_button(page, catalog, "Choose controller", can_edit ? "Editar controle" : "Escolher USB ou Bluetooth");
-        if (json_raw_value(caps, "bluetooth") == "true") {
-            unsigned long long seconds = 0;
-            if (positive_seconds(json_raw_value(view.bluetooth_json, "pairing"), seconds))
-                page.facts.push_back({"Bluetooth", "Buscando · " + std::to_string(seconds) + " s"});
-            else task_button(page, catalog, "Parear Bluetooth", "Parear Bluetooth");
+        const bool wireless = json_raw_value(caps, "bluetooth") == "true";
+        auto stage = classic_pair_text(view.bluetooth_json);
+        unsigned long long seconds = 0;
+        const bool searching = positive_seconds(json_raw_value(view.bluetooth_json, "pairing"), seconds);
+        if (sources.empty() && (searching || !stage.empty())) {
+            page.status = stage.empty() ? "Buscando controle Bluetooth" : stage;
+            page.detail = "O controle aparece na lista depois que o serviço recebe a primeira entrada.";
+            page.tone = TaskTone::busy;
+        } else if (sources.empty() && wireless) {
+            page.detail = "Para um controle sem fio, use Parear Bluetooth. Se já pareou, pressione um botão.";
+        } else if (!sources.empty()) {
+            page.detail = "Selecione o controle para mapear ou editar os comandos.";
+        } else if (page.detail.empty()) {
+            page.detail = "A lista é atualizada quando o serviço recebe entrada de um controle.";
         }
+        task_button(page, catalog, "Choose controller", can_edit ? "Editar controle" : "Escolher controle");
+        if (wireless && !searching) task_button(page, catalog, "Parear Bluetooth", "Parear Bluetooth");
         return page;
     }
     if (json_raw_value(view.setup_json, "source_valid") == "false") {
@@ -454,7 +472,8 @@ TaskPage bluetooth_task(const Section &catalog, const ServiceSnapshot::View &vie
     const bool saved_controls = json_raw_value(json_raw_value(view.status_json, "capabilities"),
                                                "bluetooth_saved_controls") == "true";
     if (positive_seconds(json_raw_value(view.bluetooth_json, "pairing"), seconds)) {
-        page.status = "Searching for a controller";
+        const auto progress = classic_pair_text(view.bluetooth_json);
+        page.status = progress.empty() ? "Buscando controle Bluetooth" : progress;
         page.tone = TaskTone::busy;
         page.facts.insert(page.facts.begin(), {"Time remaining", std::to_string(seconds) + " seconds"});
         // Pair stays available either way, so a search that found nothing can
@@ -468,7 +487,9 @@ TaskPage bluetooth_task(const Section &catalog, const ServiceSnapshot::View &vie
         page.status = "Opening the radio";
         page.tone = TaskTone::busy;
     } else {
-        page.status = state == "ready" ? "Radio ready" : state == "stopped" ? "Radio off" : state;
+        const auto progress = classic_pair_text(view.bluetooth_json);
+        page.status = state == "ready" && !progress.empty() ? progress :
+            state == "ready" ? "Radio ready" : state == "stopped" ? "Radio off" : state;
         page.tone = state == "ready" ? TaskTone::good : TaskTone::quiet;
         task_button(page, catalog, "Pair", "Pair controller");
     }

@@ -118,6 +118,7 @@ typedef struct {
     unsigned tx_no_credit, tx_failed;
     unsigned probes_sent, reset_attempts; /* attempted, not succeeded */
     long last_rx_ms;            /* monotonic ms of the last packet heard; 0: none */
+    char classic_pair_stage[24]; /* most recent pending Classic connection stage */
 } host_diag;
 
 void host_diag_get(const host_t *h, host_diag *out);
