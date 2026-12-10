@@ -48,7 +48,7 @@ Section build_screen_setup()
                 {.label="Identificar modelo", .value="",
                  .note="Digite marca, modelo e revisão comercial separados por vírgula. Exemplo: Sony,DS4,V2.",
                  .state=RowState::action, .overlay=OverlayKind::text,
-                 .overlay_text="", .overlay_command="SETUP_AUTO_META",
+                 .overlay_command="SETUP_AUTO_META",
                  .overlay_arguments={"{text}"}, .overlay_max_length=143, .overlay_hex=true},
                 {.label="Testar no PS5", .value="",
                  .state=RowState::action, .command="SETUP_AUTO_TRIAL"},
