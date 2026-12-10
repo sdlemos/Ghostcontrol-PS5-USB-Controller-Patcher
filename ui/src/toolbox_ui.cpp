@@ -4,6 +4,7 @@
 #include "bt_diagnostic_reader.hpp"
 #include "json_reply.hpp"
 #include "overlay_dispatch.hpp"
+#include "../../core/src/gc_product_version.h"
 
 #include "app_log.hpp"
 #include "core/save_file.hpp"
@@ -1108,7 +1109,7 @@ void ToolboxUi::open_beta_disclaimer(hui::ui::Feedback &feedback)
     content.icon = hui::ui::StatusKind::warning;
     content.title = "Beta build";
     content.body =
-        "This is a beta of Ghostcontrol Toolbox 2.0.\n\n"
+        "This build of Ghostcontrol Toolbox " GC_PRODUCT_VERSION " includes experimental controller support.\n\n"
         "Expect bugs. Controller profiles, wireless pads and audio features "
         "may change or break between builds. Saved profiles are not "
         "guaranteed to carry over.\n\n"

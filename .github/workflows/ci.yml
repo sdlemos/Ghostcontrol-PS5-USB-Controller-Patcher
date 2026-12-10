@@ -4,12 +4,24 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  host:
+    name: Controller and service regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native test dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libjson-c-dev
+      - name: Run host regression suite
+        run: bash run_host_tests.sh
+
   tooling:
     name: Tooling checks
     runs-on: ubuntu-latest

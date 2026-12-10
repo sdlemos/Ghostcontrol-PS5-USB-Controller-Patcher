@@ -28,7 +28,7 @@ static inline const char *gc_connection_banner_error(const char *reason)
 {
     if (!strcmp(reason, "tcp_refused")) return "TCP 3232 recusou a conexão. Confira se o klogsrv está ativo.";
     if (!strcmp(reason, "tcp_timeout")) return "TCP 3232 não respondeu no prazo. Confira o klogsrv.";
-    if (!strcmp(reason, "tcp_silent")) return "TCP 3232 conectado, sem dados de validação. Confira o klogsrv.";
+    if (!strcmp(reason, "tcp_silent")) return "TCP 3232 aceitou a conexão, mas não enviou logs. Confira o klogsrv e tente novamente.";
     if (!strcmp(reason, "tcp_connect") || !strcmp(reason, "tcp_socket") || !strcmp(reason, "tcp_setup"))
         return "Falha no TCP 3232. Confira o klogsrv em Diagnostics.";
     if (!strcmp(reason, "log_reader_busy"))
