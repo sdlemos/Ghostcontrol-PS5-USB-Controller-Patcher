@@ -313,6 +313,11 @@ int gc_hid_parse_descriptor(const uint8_t *data, size_t size, GcHidLayout *layou
             usage_count = usage_min = usage_max = 0;
         }
     }
+    for (unsigned id = 0; id < 256; ++id) {
+        if (!offsets[id]) continue;
+        ++layout->input_report_count;
+        layout->input_report_id = (uint8_t)id;
+    }
     return depth || stack_size || (!layout->count && !layout->raw_count) ? -1 : 0;
 }
 

@@ -24,6 +24,8 @@ typedef struct {
     GcHidField raw_fields[GC_HID_MAX_FIELDS];
     size_t raw_count;
     int numbered;
+    uint16_t input_report_count;
+    uint8_t input_report_id;
     unsigned axes;
     unsigned features;
     uint8_t descriptor_sha256[32];

@@ -72,12 +72,13 @@ int main(void)
     assert(!pad.buttons);
     assert(!gc_autocompat_map(&entry, &other, &layout, report, sizeof report, &pad));
     assert(gc_autocompat_single_input(&layout, 0));
-    layout.numbered = 1;
-    for (size_t i = 0; i < layout.count; ++i) layout.fields[i].report = 1;
-    for (size_t i = 0; i < layout.raw_count; ++i) layout.raw_fields[i].report = 1;
-    assert(gc_autocompat_single_input(&layout, 1));
-    assert(layout.raw_count < GC_HID_MAX_FIELDS);
-    layout.raw_fields[layout.raw_count++].report = 2;
+    const uint8_t multiple_reports[] = {
+        0x05,1,0x09,5,0xa1,1,0x85,1,0x05,9,0x09,1,0x15,0,0x25,1,
+        0x75,1,0x95,1,0x81,2,0x75,7,0x95,1,0x81,1,
+        0x85,2,0x05,1,0x09,0x30,0x75,8,0x95,1,0x81,6,0xc0
+    };
+    assert(!gc_hid_parse_descriptor(multiple_reports, sizeof multiple_reports, &layout));
+    assert(layout.count == 1 && layout.raw_count == 0);
     assert(!gc_autocompat_single_input(&layout, 1));
 
     GcAutoCheck check;

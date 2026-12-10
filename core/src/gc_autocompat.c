@@ -231,14 +231,8 @@ int gc_autocompat_same(const GcAutoKey *a, const GcAutoKey *b)
 
 int gc_autocompat_single_input(const GcHidLayout *layout, uint8_t report_id)
 {
-    if (!layout || !!layout->numbered != (report_id != 0) ||
-        layout->count > GC_HID_MAX_FIELDS || layout->raw_count > GC_HID_MAX_FIELDS ||
-        !(layout->count || layout->raw_count)) return 0;
-    for (size_t i = 0; i < layout->count; ++i)
-        if (layout->fields[i].report != report_id) return 0;
-    for (size_t i = 0; i < layout->raw_count; ++i)
-        if (layout->raw_fields[i].report != report_id) return 0;
-    return 1;
+    return layout && layout->input_report_count == 1 && layout->input_report_id == report_id &&
+        !!layout->numbered == (report_id != 0) && layout->count && layout->count <= GC_HID_MAX_FIELDS;
 }
 
 static int source_in_layout(const GcHidSource *source, const GcHidLayout *layout, int allow_array)
