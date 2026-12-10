@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.4.0-beta.1 · AutoCompat experimental
+
+- A aba **Compatibility Lab** aprende e verifica ligações a um relatório USB HID, com prévia dos botões e eixos e confirmação de saída virtual separada do teste em jogo.
+- Um perfil portátil usa VID/PID, interface, SHA-256 do descritor, ID e tamanho do relatório. Perfis locais podem ser reabertos e perfis de teste podem ser oferecidos a partir de `incoming.profile`.
+- Um ensaio preserva o slot existente, neutraliza a saída antes da troca e valida relatórios novos. Controles com regras próprias mantêm a prioridade.
+- A exportação voluntária gera um arquivo declarativo local. O catálogo online, a assinatura de publicação e o envio ao GitHub ficam em uma etapa posterior.
+- A CI executa a suíte host e a mensagem do TCP 3232 distingue conexão silenciosa. A mensagem de abertura usa a versão do pacote.
+
 ## 2.3.0
 
 - **Segundo DS4.** A busca Bluetooth volta a avançar quando o rádio deixa de confirmar o fim de uma busca anterior, preservando os controles que já estão ligados.
