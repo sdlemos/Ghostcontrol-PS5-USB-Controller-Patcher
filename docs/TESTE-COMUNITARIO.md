@@ -1,8 +1,17 @@
-# Ghostcontrol 2.4.0-beta.4
+# Testes comunitários da Ghostcontrol 2.4.0
 
-Versão de teste comunitário do fork `sdlemos`. Instale o ZIP completo para
-atualizar a interface e o serviço juntos. Se carregar o ELF separadamente,
-confirme em **About** que a versão do serviço corresponde à da Toolbox.
+A Toolbox 2.4.0 faz parte do fork `sdlemos`.
+
+## Instalação e atualização
+
+1. Extraia a pasta `PPSA62838` do ZIP para o diretório de aplicativos homebrew
+   usado no seu PS5. O ZIP traz a Toolbox e o serviço da mesma revisão.
+2. Abra a Toolbox. Com o carregador de ELF disponível, inicie **Ghosttooth API**
+   se o serviço estiver ausente. Para atualizar um serviço já em execução,
+   use **Ghosttooth API → Restart Ghosttooth API**.
+3. Abra **About** e confira **Toolbox version** e **Service version**. As duas
+   devem mostrar `2.4.0`. Se você carrega o serviço separadamente, use o ELF
+   avulso da mesma release.
 
 ## Joy-Con esquerdo no PS5
 
@@ -14,7 +23,7 @@ enlace esgotado, antes de completar a autenticação. [Códigos HCI do Bluetooth
 O DS3 USB enviou a primeira entrada virtual com sucesso na mesma sessão,
 com fluxo TCP 3232 observado.
 
-A beta.4 registra a confirmação do rádio ao comando de capacidades SSP e
+A 2.4.0 registra a confirmação do rádio ao comando de capacidades SSP e
 a chegada da resposta do controle quando observada. **Bluetooth** e
 **Compatibility Lab** preservam o resultado da última tentativa. O código
 HCI aparece quando disponível. O pareamento do Joy-Con esquerdo continua
@@ -31,8 +40,7 @@ pendente de confirmação no PS5.
    `/data/ghostcontrol-app-service/exports/ghostcontrol-diagnostics.txt`.
    O resumo inclui versão, revisão, TCP, rádio, tentativas Classic,
    última falha SSP e estado dos slots. Informe firmware, transporte, marca
-   e modelo junto com o arquivo no canal em que recebeu a beta. Quando o
-   repositório habilitar **Issues**, use o formulário de compatibilidade.
+   e modelo junto com o arquivo no canal da comunidade ou pelo [formulário de compatibilidade](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/issues/new?template=controller-compatibility.yml).
 4. Para contribuir com um perfil, use **Exportar para revisão** no
    [Compatibility Lab](AUTOCOMPAT.md) e compartilhe o `contribution.profile`.
    Outro participante pode importá-lo como `incoming.profile` e testar o
@@ -83,6 +91,6 @@ com código 2. Ele deixa os arquivos intactos.
 | Perfil portátil entre consoles | Correspondência, teste em jogo e reversão |
 | Retorno de repouso e atualização | Retomada de controles e versão ativa do serviço |
 
-Nesta beta, os perfis circulam por troca voluntária de arquivos. A oferta
+Na 2.4.0, os perfis circulam por troca voluntária de arquivos. A oferta
 automática pela rede ainda depende de um catálogo assinado com revisão de
 perfis e revogação.

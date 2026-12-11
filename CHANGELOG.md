@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.4.0
+
+- **Compatibility Lab.** Mapeamento guiado de USB HID e Bluetooth Classic HID genérico, prévia com amostras novas, verificação de eixos e solturas, ensaio em jogo e reversão.
+- **Perfis portáteis.** Salvar, exportar, importar e reutilizar perfis por identidade de hardware. O comparador distingue mapeamentos equivalentes, conflitos e variantes de controle.
+- **Pareamento e suporte.** Setup abre a busca Bluetooth. A Toolbox mostra a etapa, preserva o resultado e inclui códigos Classic e SSP no relatório local. Os caminhos dedicados de controle continuam com prioridade.
+- **Publicação.** A versão estável abre sem o aviso de beta. O guia corrige o caminho de importação e exportação para o serviço da Toolbox. A CI compila a tela de conexão.
+- **Validação física.** Os logs confirmam o DS3 por USB e documentam a falha de autenticação do Joy-Con esquerdo na beta.3. O teste do Joy-Con segue aberto. O compartilhamento de perfis nesta versão é por arquivo.
+
 ## 2.4.0-beta.4 · Teste comunitário
 
 - Bluetooth e Compatibility Lab preservam a última etapa encerrada do pareamento Classic e o código retornado pelo rádio. O log distingue a resposta local de capacidades SSP do evento recebido do controle. Premir Parear durante uma tentativa preserva o diagnóstico e estende a busca.

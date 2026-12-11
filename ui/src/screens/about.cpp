@@ -15,7 +15,8 @@ Section build_screen_about()
 {
     return {"About", "About Ghostcontrol and its contributors",
             {
-                {"Ghostcontrol Toolbox", "", "About this app.", RowState::action, {"Ghostcontrol Toolbox 2.0.", "The app build number is not shown here; Service version is listed separately."}},
+                {.label="Toolbox version", .value="-", .note="Version of this installed application.",
+                 .state=RowState::live, .live=LiveSource::app_version, .read_only=true},
                 {"Service version", "-", "Version reported by the running service.", RowState::live, {},
                  LiveSource::service_version},
                 {"About this version", "", "A standalone app, without changes to the console interface.", RowState::action, {"This version runs as a standalone app on the home screen.", "It does not patch the console Home or Settings interface.", "Legacy privileged game bridges are not available in this app."}},

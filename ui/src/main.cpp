@@ -26,6 +26,7 @@
 #include "json_reply.hpp"
 
 #include "gc_client.h"
+#include "gc_product_version.h"
 
 #include "core/input.hpp"
 #include "core/save_file.hpp"
@@ -164,7 +165,9 @@ int main()
     app_preferences.start();
     ghostcontrol::ToolboxUi ui(&service);
     ui.set_app_preferences(&app_preferences);
-    ui.arm_beta_disclaimer();
+    constexpr std::string_view version = GC_PRODUCT_VERSION;
+    if (version.find('-') < version.find('+'))
+        ui.arm_beta_disclaimer();
     /* Support and community codes: same raw RGBA pair as the logo, generated
      * by tools/make-qr-assets.py and decoded back there before packaging. A
      * code that did not load is reported on its card, never faked. */

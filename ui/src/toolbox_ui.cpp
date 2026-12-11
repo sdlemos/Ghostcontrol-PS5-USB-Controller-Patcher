@@ -430,9 +430,12 @@ std::string resolve_live(LiveSource source, const ServiceSnapshot::View &service
         const JsonReply j(service.audio_json);
         return j.success()?j.string_field("state")+" / "+j.string_field("selected")+" / "+j.string_field("seam_blocking"):"Audio status unavailable";
     }
+    case LiveSource::app_version:
+        return GC_PRODUCT_VERSION;
     case LiveSource::service_version:
     {
-        const std::string_view found = json_value(service.status_json, "version");
+        if (service.link != ServiceSnapshot::Link::up) return "-";
+        const std::string_view found = json_value(service.status_json, "product_version");
         return found.empty() ? std::string("-") : std::string(found);
     }
     case LiveSource::active_slots:

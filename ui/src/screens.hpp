@@ -40,7 +40,8 @@ enum class RowState
 enum class LiveSource
 {
     none,
-    service_version,  // STATUS "version"
+    app_version,      // packaged Toolbox product version
+    service_version,  // STATUS "product_version"
     active_slots,     // STATUS slots whose "connected" is true, counted
     service_state,    // STATUS "service"
     bluetooth_state,  // BLUETOOTH_STATUS "bluetooth"

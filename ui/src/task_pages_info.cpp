@@ -144,8 +144,7 @@ TaskPage about_task(const Section &catalog, const ServiceSnapshot::View &view,
 #endif
     page.tone = TaskTone::quiet;
     page.facts = {
-        {"Toolbox edition", "2.0"},
-        {"App build number", "Not reported here"},
+        {"Toolbox version", read ? task_read(catalog, read, LiveSource::app_version) : "Not reported"},
         {"Service version", report_value(catalog, read, view, LiveSource::service_version)},
     };
     page.items = {

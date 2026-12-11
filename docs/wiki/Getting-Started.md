@@ -1,5 +1,7 @@
 # Getting Started
 
+For Ghostcontrol Toolbox 2.4.0, install the standalone application ZIP and follow the [current setup and upgrade guide](../TESTE-COMUNITARIO.md). The instructions below cover the historical combined ELF builds.
+
 ## What you need
 
 - A jailbroken PS5 with an ELF loader.

@@ -8,9 +8,15 @@
 
 # Ghostcontrol
 
-## Teste comunitário da Toolbox 2.4.0-beta.4
+## Toolbox 2.4.0
 
-O **Compatibility Lab** guia o mapeamento, o teste no PS5 e a troca de perfis portáteis USB HID e Bluetooth Classic HID. Consulte o [roteiro de teste, relatório de pareamento e envio de contribuições](docs/TESTE-COMUNITARIO.md). A versão estável publicada atualmente é a 2.3.0.
+O **Compatibility Lab** guia o mapeamento, testa botões e eixos na Toolbox e permite validar a saída em jogo. É possível salvar, reverter e compartilhar perfis USB HID e Bluetooth Classic HID de formato compatível. Abra **Bluetooth** ou **Compatibility Lab** para acompanhar a etapa e o resultado do pareamento.
+
+- [Aplicativo completo para PS5](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/releases/download/v2.4.0/Ghostcontrol-Toolbox-2.4.0-PPSA62838.zip)
+- [GhosttoothAPI.elf avulso](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/releases/download/v2.4.0/GhosttoothAPI.elf)
+- [Notas, código-fonte e SHA-256](https://github.com/sdlemos/Ghostcontrol-PS5-USB-Controller-Patcher/releases/tag/v2.4.0)
+
+O ZIP completo inclui a Toolbox e o serviço da mesma revisão. Depois de atualizar, use **Ghosttooth API → Restart Ghosttooth API** e confira as duas versões em **About**. Consulte o [guia de perfis](docs/AUTOCOMPAT.md) e o [roteiro de testes comunitários](docs/TESTE-COMUNITARIO.md). O pareamento do Joy-Con esquerdo ainda precisa ser confirmado no PS5.
 
 ## Toolbox 2.3.0
 

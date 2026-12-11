@@ -12,13 +12,13 @@ O assistente está na aba **Compatibility Lab**. O ensaio portátil cobre USB HI
 6. **Salvar neste PS5** cria um arquivo para a impressão digital daquele controle. Na próxima conexão, selecione o controle e **Usar perfil salvo** para testar diretamente a saída no PS5. Um arquivo sem comprovante local válido passa pela verificação dos comandos. **Reverter** desativa o mapa de ensaio na conexão atual.
 
 Quando um arquivo de teste for recebido de outra pessoa, coloque-o em
-`/data/ghostcontrol/autocompat/incoming.profile` e use **Importar perfil de teste**.
+`/data/ghostcontrol-app-service/autocompat/incoming.profile` e use **Importar perfil de teste**. Transfira um arquivo regular com acesso de leitura e escrita para o proprietário (`0600`).
 Ao selecionar o controle, a Toolbox oferece o arquivo que já está na pasta se o formato coincidir.
 O teste só abre quando transporte, VID/PID, interface, hash do descritor, ID e comprimento do relatório coincidem. A interface USB usa seu próprio número e Bluetooth Classic usa 0 nesse campo. Um perfil e uma regra local já selecionados têm prioridade. Os drivers dedicados continuam no caminho próprio.
 
 ## Contribuir
 
-**Exportar para revisão** cria `/data/ghostcontrol/autocompat/contribution.profile`.
+**Exportar para revisão** cria `/data/ghostcontrol-app-service/autocompat/contribution.profile`.
 O arquivo contém a identificação comercial fornecida, o formato público do
 descritor e as regras de entrada. A verificação no jogo é uma confirmação do
 participante. Inclua o firmware, o build do Ghostcontrol e o que testou ao
@@ -31,8 +31,7 @@ não carrega identificadores de conta, chaves Bluetooth, serial individual,
 endereços ou amostras cruas. A exportação preserva o perfil local existente.
 
 O canal colaborativo completo depende de fila revisada, catálogo com
-assinatura verificável, cache e revogação. Esta build local usa a troca de
-arquivos para permitir o ensaio entre consoles. Veja o fluxo proposto no
+assinatura verificável, cache e revogação. A 2.4.0 usa a troca de arquivos para permitir o ensaio entre consoles. Veja o fluxo proposto no
 [relatório da revisão](AUTOCOMPAT-REVISAO.md).
 
 ## Verificação
