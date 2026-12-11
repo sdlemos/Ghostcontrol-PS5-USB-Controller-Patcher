@@ -34,6 +34,27 @@ with tempfile.TemporaryDirectory() as temp:
     result = subprocess.run([str(binary), str(submitted)], capture_output=True, text=True, check=True)
     assert f"bt-classic 1234:5678 interface=0 report=0/1 descriptor={descriptor}" in result.stdout
     assert "Example" not in result.stdout
+    candidate = folder / "candidate.txt"
+
+    def compare(content, code, expected):
+        candidate.write_text(content, encoding="ascii")
+        result = subprocess.run(
+            [str(binary), "--compare", str(submitted), str(candidate)],
+            capture_output=True, text=True,
+        )
+        assert result.returncode == code, (result.returncode, result.stdout, result.stderr)
+        assert result.stdout.strip() == expected
+
+    cross = "hid.button.CROSS=0,0,1,9,1,0,1,1\n"
+    circle = "hid.button.CIRCLE=0,1,1,9,2,0,1,1\n"
+    submitted.write_text(profile + circle, encoding="ascii")
+    reordered = profile.replace(cross, circle + cross).replace("Example", "Other brand")
+    compare(reordered, 0, "same-mapping")
+    compare((profile + circle).replace("hid.button.CROSS", "hid.button.SQUARE"), 3, "mapping-conflict")
+    submitted.write_text(profile, encoding="ascii")
+    compare(profile.replace(descriptor, "ab" * 32), 4, "different-controller")
+    compare(profile.replace("transport=bt-classic", "transport=usb"), 4, "different-controller")
+    compare(profile + "serial=private\n", 1, "")
     for bad in (profile + "serial=private\n", profile.replace("CROSS", "PS"),
                 profile.replace("interface=0", "interface=1"), profile + " " * 4096):
         submitted.write_text(bad, encoding="ascii")
