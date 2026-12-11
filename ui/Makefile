@@ -109,6 +109,7 @@ test: test-internal
 endif
 
 test-public:
+	$(HOST_CXX) -std=c++20 -fsyntax-only src/task_pages_connect.cpp
 	python3 $(TOOLS)/tests/test_updates_ui.py
 	python3 $(TOOLS)/tests/test_connection_diagnostics.py
 	python3 $(TOOLS)/tests/test_setup_trace.py

@@ -139,7 +139,11 @@ static std::string classic_pair_outcome_text(std::string_view bluetooth)
         message = "A conexão terminou antes de o controle ficar pronto";
     else if (result == "radio_send_failed" || result == "radio_reply_failed")
         message = "O rádio não confirmou o comando de pareamento";
-    if (!message.empty() && !code.empty() && code != "0x00") message += " (" + code + ")";
+    if (!message.empty() && !code.empty() && code != "0x00") {
+        message += " (";
+        message += code;
+        message += ')';
+    }
     return message;
 }
 
